@@ -39,7 +39,7 @@
  
 --- a/chrome/browser/ui/tabs/tab_features.cc
 +++ b/chrome/browser/ui/tabs/tab_features.cc
-@@ -592,6 +592,12 @@ void TabFeatures::Init(TabInterface& tab
+@@ -595,6 +595,12 @@ void TabFeatures::Init(TabInterface& tab
              tab, tab, profile->GetPrefs(), *page_action_controller_);
    }
  

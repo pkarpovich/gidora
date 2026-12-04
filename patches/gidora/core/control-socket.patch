@@ -1681,10 +1681,10 @@
  #include "chrome/browser/glic/glic_pref_names.h"
  #include "chrome/browser/metrics/profile_pref_names.h"
  #include "chrome/browser/nearby_sharing/common/nearby_share_prefs.h"
-@@ -228,6 +229,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+@@ -226,6 +227,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+   (*s_allowlist)[::prefs::kHeliumLayout] = settings_api::PrefType::kNumber;
+   (*s_allowlist)[::prefs::kHeliumVerticalRightAligned] =
        settings_api::PrefType::kBoolean;
-   (*s_allowlist)[::prefs::kHeliumVerticalPinnedTabsPerRow] =
-       settings_api::PrefType::kNumber;
 +  (*s_allowlist)[gidora::control::kControlSocketEnabled] =
 +      settings_api::PrefType::kBoolean;
    (*s_allowlist)[::prefs::kHeliumCenteredLocationBar] =
