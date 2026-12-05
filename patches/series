@@ -30,3 +30,4 @@ gidora/core/control-socket.patch
 gidora/core/remote-debugging-guard.patch
 gidora/settings/password-manager-toggle.patch
 gidora/settings/gidora-version-in-about.patch
+gidora/ui/floating-contents.patch

@@ -1,0 +1,166 @@
+--- a/chrome/browser/ui/views/frame/contents_container_view.cc
++++ b/chrome/browser/ui/views/frame/contents_container_view.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/ui/views/frame/contents_container_view.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <optional>
+ #include <utility>
+@@ -25,6 +26,7 @@
+ #include "chrome/browser/ui/views/frame/contents_container_outline.h"
+ #include "chrome/browser/ui/views/frame/contents_separator.h"
+ #include "chrome/browser/ui/views/frame/contents_web_view.h"
++#include "chrome/browser/ui/views/frame/multi_contents_view.h"
+ #include "chrome/browser/ui/views/frame/scrim_view.h"
+ #include "chrome/browser/ui/views/frame/tab_modal_dialog_host.h"
+ #include "chrome/browser/ui/views/frame/top_container_view.h"
+@@ -336,8 +338,10 @@ void ContentsContainerView::UpdateBorder
+     return;
+   }
+ 
+-  const int frame_radius = GetPaddedFrameRadius();
+   const int generic_radius = GetGenericFrameRadius();
++  const int frame_radius =
++      std::max(generic_radius, GetSystemWindowRadius() -
++                                   MultiContentsView::kWindowEdgeContentInset);
+ 
+   const int lower_left_radius =
+       round_bottom_left_window_corner_ ? frame_radius : generic_radius;
+--- a/chrome/browser/ui/views/frame/multi_contents_view.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
+@@ -11,6 +11,7 @@
+ #include "base/check_deref.h"
+ #include "base/notreached.h"
+ #include "build/build_config.h"
++#include "cc/paint/paint_flags.h"
+ #include "chrome/browser/actor/ui/actor_overlay_web_view.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -32,6 +33,7 @@
+ #include "chrome/browser/ui/views/frame/safe_invoke/safe_invoke.h"
+ #include "chrome/browser/ui/views/frame/scrim_view.h"
+ #include "chrome/browser/ui/views/frame/themed_background.h"
++#include "chrome/browser/ui/views/helium/frame_corner_radius.h"
+ #include "chrome/browser/ui/views/new_tab_footer/footer_web_view.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+ #include "chrome/common/pref_names.h"
+@@ -41,12 +43,18 @@
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/common/url_constants.h"
++#include "third_party/skia/include/core/SkColor.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/ozone_buildflags.h"
+ #include "ui/compositor/layer.h"
++#include "ui/gfx/canvas.h"
+ #include "ui/gfx/geometry/outsets.h"
+ #include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/rect_f.h"
+ #include "ui/gfx/geometry/rounded_corners_f.h"
++#include "ui/gfx/geometry/vector2d.h"
++#include "ui/gfx/shadow_value.h"
++#include "ui/gfx/skia_paint_util.h"
+ #include "ui/views/layout/flex_layout_types.h"
+ #include "ui/views/layout/layout_types.h"
+ #include "ui/views/layout/proposed_layout.h"
+@@ -60,6 +68,39 @@ namespace {
+ constexpr int kSnapDistance = 15;
+ constexpr float kZenTopChromeAttachedThreshold = 0.5f;
+ 
++constexpr int kContentsShadowBlur = 16;
++constexpr int kContentsShadowOffsetY = 2;
++constexpr SkColor kContentsShadowColor = SkColorSetA(SK_ColorBLACK, 0x40);
++
++// Draws the shadow of a single page. The page is opaque and sits above this
++// view, so only the blurred edge of the shape stays visible.
++class ContentsShadowView : public views::View {
++  METADATA_HEADER(ContentsShadowView, views::View)
++
++ public:
++  ContentsShadowView() {
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    SetCanProcessEventsWithinSubtree(false);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    gfx::RectF shape(GetLocalBounds());
++    // One more unit keeps the shape under the page at its rounded corners.
++    shape.Inset(kContentsShadowBlur + 1);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(kContentsShadowColor);
++    flags.setLooper(gfx::CreateShadowDrawLooper(
++        {gfx::ShadowValue(gfx::Vector2d(0, kContentsShadowOffsetY),
++                          kContentsShadowBlur, kContentsShadowColor)}));
++    canvas->DrawRoundRect(shape, GetGenericFrameRadius(), flags);
++  }
++};
++
++BEGIN_METADATA(ContentsShadowView)
++END_METADATA
++
+ bool IsTopChromeAttached(const BrowserView& browser_view,
+                          bool should_show_top_separator) {
+   return should_show_top_separator &&
+@@ -92,6 +133,7 @@ MultiContentsView::MultiContentsView(
+ 
+   background_view_ =
+       AddChildView(std::make_unique<MultiContentsBackgroundView>(browser_view));
++  contents_shadow_view_ = AddChildView(std::make_unique<ContentsShadowView>());
+ 
+   contents_container_views_.push_back(
+       AddChildView(std::make_unique<ContentsContainerView>(browser_view_)));
+@@ -210,6 +252,7 @@ MultiContentsView::~MultiContentsView()
+   resize_area_ = nullptr;
+   contents_separators_.Reset();
+   background_view_ = nullptr;
++  contents_shadow_view_ = nullptr;
+   RemoveAllChildViews();
+ }
+ 
+@@ -582,16 +625,21 @@ views::ProposedLayout MultiContentsView:
+   if (IsInSplitView()) {
+     available_space.Inset(split_view_insets_);
+   } else if (should_use_rounded_frame) {
+-    gfx::Insets single_insets(kSplitViewContentInset);
++    gfx::Insets single_insets(kWindowEdgeContentInset);
+     single_insets.set_top(attached_chrome.TopInset());
+     single_insets.set_left(contents_separators_.leading_side_chrome_attached
+                                ? 0
+-                               : kSplitViewContentInset);
++                               : kWindowEdgeContentInset);
+     single_insets.set_right(contents_separators_.trailing_side_chrome_attached
+                                 ? 0
+-                                : kSplitViewContentInset);
++                                : kWindowEdgeContentInset);
+     available_space.Inset(single_insets);
+   }
++  gfx::Rect shadow_bounds = available_space;
++  shadow_bounds.Outset(kContentsShadowBlur);
++  layouts.child_layouts.emplace_back(contents_shadow_view_.get(),
++                                     !is_in_split && should_use_rounded_frame,
++                                     shadow_bounds);
+   ViewSizes sizes = GetViewSizes(available_space);
+ 
+   gfx::Rect start_rect, resize_rect, end_rect;
+--- a/chrome/browser/ui/views/frame/multi_contents_view.h
++++ b/chrome/browser/ui/views/frame/multi_contents_view.h
+@@ -63,6 +63,7 @@ class MultiContentsView
+   };
+ 
+   static constexpr int kSplitViewContentInset = 3;
++  static constexpr int kWindowEdgeContentInset = 8;
+ 
+   MultiContentsView(BrowserView* browser_view,
+                     std::unique_ptr<MultiContentsViewDelegate> delegate);
+@@ -306,6 +307,7 @@ class MultiContentsView
+   std::unique_ptr<MultiContentsViewDelegate> delegate_;
+ 
+   raw_ptr<MultiContentsBackgroundView> background_view_;
++  raw_ptr<views::View> contents_shadow_view_;
+ 
+   // Holds ContentsContainerViews, when not in a split view the second
+   // ContentsContainerView is not visible.
