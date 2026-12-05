@@ -15,11 +15,17 @@ run = "uv pip install --quiet requests==2.34.2 pillow==13.0.0"
 [tasks.setup]
 description = "Download Chromium, apply the patches and generate the build files"
 depends = ["deps"]
-run = "zsh -c 'unset GOROOT GOBIN GOTOOLDIR; source dev.sh && he setup'"
+run = [
+  "zsh -c 'unset GOROOT GOBIN GOTOOLDIR; source dev.sh && he setup'",
+  "devutils/gidora_version.sh",
+]
 
 [tasks.build]
 description = "Build the development binary"
-run = "zsh -c 'unset GOROOT GOBIN GOTOOLDIR; source dev.sh && he build'"
+run = [
+  "devutils/gidora_version.sh",
+  "zsh -c 'unset GOROOT GOBIN GOTOOLDIR; source dev.sh && he build'",
+]
 
 [tasks.start]
 description = "Run the development build with its own data directory"
@@ -28,7 +34,11 @@ run = "zsh -c 'source dev.sh && he run'"
 [tasks.release]
 description = "Build the release app from a clean source tree"
 depends = ["deps"]
-run = "bash -c 'unset GOROOT GOBIN GOTOOLDIR; set -euo pipefail; source devutils/shared.sh; prepare_sources true; configure_build arm64 release; helium_build chrome/installer/mac'"
+run = [
+  "bash -c 'unset GOROOT GOBIN GOTOOLDIR; set -euo pipefail; source devutils/shared.sh; prepare_sources true'",
+  "devutils/gidora_version.sh",
+  "bash -c 'unset GOROOT GOBIN GOTOOLDIR; set -euo pipefail; source devutils/shared.sh; configure_build arm64 release; helium_build chrome/installer/mac'",
+]
 
 [tasks.ctl-check]
 description = "Format, lint and test gidoractl"
@@ -52,7 +62,10 @@ run = [
 
 [tasks.release-update]
 description = "Rebuild the release app after a source change, without fetching sources again"
-run = "bash -c 'unset GOROOT GOBIN GOTOOLDIR; set -euo pipefail; source devutils/shared.sh; helium_build chrome/installer/mac'"
+run = [
+  "devutils/gidora_version.sh",
+  "bash -c 'unset GOROOT GOBIN GOTOOLDIR; set -euo pipefail; source devutils/shared.sh; helium_build chrome/installer/mac'",
+]
 
 [tasks.sign]
 description = "Sign the release app with the Developer ID certificate, without notarization"

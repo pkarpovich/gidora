@@ -1,0 +1,73 @@
+--- a/chrome/browser/resources/settings/about_page/about_page.html.ts
++++ b/chrome/browser/resources/settings/about_page/about_page.html.ts
+@@ -50,6 +50,7 @@ export function getHtml(this: SettingsAb
+         </a>
+       </span>
+ </if>
++      <div class="secondary">$i18n{aboutGidoraVersion}</div>
+       <div class="secondary">$i18n{aboutBrowserVersion}</div>
+     </div>
+ <if expr="not is_chromeos">
+--- a/chrome/browser/ui/webui/settings/BUILD.gn
++++ b/chrome/browser/ui/webui/settings/BUILD.gn
+@@ -4,6 +4,7 @@
+ 
+ import("//build/config/ozone.gni")
+ import("//build/config/ui.gni")
++import("//build/util/process_version.gni")
+ import("//components/signin/features.gni")
+ import("//mojo/public/tools/bindings/mojom.gni")
+ 
+@@ -157,6 +158,12 @@ source_set("settings") {
+   allow_circular_includes_from = [ "//chrome/browser/ui/safety_hub" ]
+ }
+ 
++process_version("gidora_version_header") {
++  sources = [ "//chrome/GIDORA_VERSION" ]
++  template_file = "gidora_version.h.version"
++  output = "$target_gen_dir/gidora_version.h"
++}
++
+ source_set("impl") {
+   sources = [
+     "about_handler.cc",
+@@ -210,6 +217,7 @@ source_set("impl") {
+   ]
+ 
+   deps = [
++    ":gidora_version_header",
+     ":settings",
+     "//chrome/app:command_ids",
+     "//chrome/app:generated_resources",
+--- /dev/null
++++ b/chrome/browser/ui/webui/settings/gidora_version.h.version
+@@ -0,0 +1,10 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_WEBUI_SETTINGS_GIDORA_VERSION_H_
++#define CHROME_BROWSER_UI_WEBUI_SETTINGS_GIDORA_VERSION_H_
++
++#define GIDORA_PRODUCT_VERSION "@GIDORA_MAJOR@.@GIDORA_MINOR@.@GIDORA_PATCH@"
++
++#endif  // CHROME_BROWSER_UI_WEBUI_SETTINGS_GIDORA_VERSION_H_
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -62,6 +62,7 @@
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/webui/management/management_ui.h"
+ #include "chrome/browser/ui/webui/policy_indicator_localized_strings_provider.h"
++#include "chrome/browser/ui/webui/settings/gidora_version.h"
+ #include "chrome/browser/ui/webui/settings/glic_handler.h"
+ #include "chrome/browser/ui/webui/settings/reset_settings_handler.h"
+ #include "chrome/browser/ui/webui/settings/shared_settings_localized_strings_provider.h"
+@@ -383,6 +384,8 @@ void AddAboutStrings(content::WebUIDataS
+   std::u16string browser_version = VersionUI::GetAnnotatedVersionStringForUi();
+ 
+   html_source->AddString("aboutBrowserVersion", browser_version);
++  html_source->AddString("aboutGidoraVersion",
++                         "Gidora " GIDORA_PRODUCT_VERSION);
+   html_source->AddString(
+       "aboutProductCopyright",
+       base::i18n::MessageFormatter::FormatWithNumberedArgs(
