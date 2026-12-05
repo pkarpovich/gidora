@@ -1,0 +1,247 @@
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -325,7 +325,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+ 
+   (*s_allowlist)[::prefs::kNewTabNextToActive] =
+       settings_api::PrefType::kBoolean;
+-  (*s_allowlist)[::prefs::kTabCyclingMRU] =
++  (*s_allowlist)[::prefs::kTabCyclingMRU] = settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::tabs::kGidoraGroupBackgroundLinks] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kHeliumPersistentPins] =
+       settings_api::PrefType::kBoolean;
+--- a/chrome/browser/resources/settings/gidora_page/gidora_page.html
++++ b/chrome/browser/resources/settings/gidora_page/gidora_page.html
+@@ -5,6 +5,11 @@
+       label="Agent control socket"
+       sub-label="Lets local command-line tools control this browser through gidoractl.">
+   </settings-toggle-button>
++  <settings-toggle-button id="groupBackgroundLinks" class="hr"
++      pref-key="gidora.tabs.group_background_links"
++      label="Group tabs opened in the background"
++      sub-label="A link opened in a background tab forms a group with the page it came from. The group goes away when one tab is left in it.">
++  </settings-toggle-button>
+   <settings-toggle-button id="passwordManager" class="hr"
+       pref-key="credentials_enable_service"
+       label="Built-in password manager"
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -14,6 +14,7 @@
+ #include <ranges>
+ #include <set>
+ #include <string>
++#include <string_view>
+ #include <utility>
+ #include <vector>
+ 
+@@ -27,6 +28,7 @@
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
++#include "base/location.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/metrics/histogram_functions.h"
+@@ -36,6 +38,9 @@
+ #include "base/notimplemented.h"
+ #include "base/notreached.h"
+ #include "base/observer_list.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "base/trace_event/common/trace_event_common.h"
+ #include "base/trace_event/trace_event.h"
+ #include "base/types/pass_key.h"
+@@ -75,6 +80,7 @@
+ #include "chrome/browser/ui/tabs/tab_muted_utils.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_delegate.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "chrome/browser/ui/tabs/tab_strip_prefs.h"
+ #include "chrome/browser/ui/tabs/tab_strip_user_gesture_details.h"
+ #include "chrome/browser/ui/tabs/tab_utils.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_metrics.h"
+@@ -1827,6 +1833,10 @@ void TabStripModel::AddTab(std::unique_p
+   // closed we'll jump back to the parent tab.
+   bool inherit_opener = (add_types & ADD_INHERIT_OPENER) == ADD_INHERIT_OPENER;
+ 
++  // Set when a pinned tab opens a background link and has no group for its
++  // links yet. The new tab starts that group once it is in the model.
++  std::optional<tabs::TabHandle> pinned_opener;
++
+   if (ui::PageTransitionTypeIncludingQualifiersIs(transition,
+                                                   ui::PAGE_TRANSITION_LINK) &&
+       (add_types & ADD_FORCE_INDEX) == 0) {
+@@ -1843,6 +1853,24 @@ void TabStripModel::AddTab(std::unique_p
+     if (!group.has_value()) {
+       group = GetTabGroupForTab(active_index());
+     }
++
++    if (!group.has_value() && !(add_types & ADD_ACTIVE) && group_model_ &&
++        ContainsIndex(active_index()) &&
++        !GetSplitForTab(active_index()).has_value() &&
++        profile_->GetPrefs()->GetBoolean(tabs::kGidoraGroupBackgroundLinks)) {
++      if (IsTabPinned(active_index())) {
++        pinned_opener = GetTabAtIndex(active_index())->GetHandle();
++        const auto it = pinned_opener_groups_.find(*pinned_opener);
++        if (it != pinned_opener_groups_.end() &&
++            group_model_->ContainsTabGroup(it->second)) {
++          group = it->second;
++          pinned_opener.reset();
++        }
++      } else {
++        group = StartAutoGroup(active_index(), GetActiveWebContents());
++        auto_groups_.insert(*group);
++      }
++    }
+   } else {
+     // For all other types, respect what was passed to us, normalizing -1s and
+     // values that are too large.
+@@ -1913,6 +1941,13 @@ void TabStripModel::AddTab(std::unique_p
+   // Reset the index, just in case insert ended up moving it on us.
+   index = GetIndexOfTab(tab_ptr);
+ 
++  if (pinned_opener && pinned_opener->Get() && !IsTabPinned(index)) {
++    pinned_opener_groups_.insert_or_assign(
++        *pinned_opener,
++        StartAutoGroup(index, pinned_opener->Get()->GetContents()));
++    index = GetIndexOfTab(tab_ptr);
++  }
++
+   // In the "quick look-up" case detailed above, we want to reset the opener
+   // relationship on any active tab change, even to another tab in the same tree
+   // of openers. A jump would be too confusing at that point.
+@@ -2523,6 +2558,10 @@ void TabStripModel::ChangeTabGroupVisual
+   visuals.new_visuals = &visual_data;
+ 
+   tab_group->SetVisualData(visual_data, is_customized);
++  if (is_customized) {
++    // A group that the user named or recolored is theirs to keep.
++    auto_groups_.erase(group_id);
++  }
+   NotifyTabGroupVisualsChanged(group_id, visuals);
+ }
+ 
+@@ -5509,6 +5548,39 @@ void TabStripModel::MoveTabsToIndexImpl(
+                      destination_index, group, pin, kRetainCollectionTypes));
+ }
+ 
++tab_groups::TabGroupId TabStripModel::StartAutoGroup(
++    int index,
++    content::WebContents* opener) {
++  const tab_groups::TabGroupId group = tab_groups::TabGroupId::GenerateNew();
++  AddToNewGroupImpl({index}, group, /*is_ephemeral=*/false);
++
++  std::string_view site = opener->GetLastCommittedURL().host();
++  site = base::RemovePrefix(site, "www.").value_or(site);
++  ChangeTabGroupVisuals(
++      group,
++      tab_groups::TabGroupVisualData(
++          base::UTF8ToUTF16(site),
++          group_model_->GetTabGroup(group)->visual_data()->color()),
++      /*is_customized=*/false);
++
++  delegate_->GroupAdded(group);
++  for (TabStripModelObserver& observer : observers_) {
++    observer.OnTabGroupAdded(group);
++  }
++  return group;
++}
++
++void TabStripModel::DissolveAutoGroup(const tab_groups::TabGroupId& group) {
++  if (closing_all_ || !group_model_ || !auto_groups_.contains(group) ||
++      !group_model_->ContainsTabGroup(group)) {
++    return;
++  }
++  const gfx::Range tabs = group_model_->GetTabGroup(group)->ListTabs();
++  if (tabs.length() == 1) {
++    RemoveFromGroup({static_cast<int>(tabs.start())});
++  }
++}
++
+ void TabStripModel::TabGroupStateChanged(
+     int index,
+     tabs::TabInterface* tab,
+@@ -5546,6 +5618,18 @@ void TabStripModel::TabGroupStateChanged
+       contents_data_->CloseDetachedTabGroup(initial_group.value());
+       selection_model_.InvalidateListSelectionModel(
+           base::PassKey<TabStripModel>());
++      auto_groups_.erase(initial_group.value());
++      base::EraseIf(pinned_opener_groups_, [&](const auto& entry) {
++        return entry.second == initial_group.value();
++      });
++    } else if (tab_group->tab_count() == 1 &&
++               auto_groups_.contains(initial_group.value())) {
++      // The model is in the middle of an update here, so the last tab leaves
++      // the group in a task of its own.
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(&TabStripModel::DissolveAutoGroup,
++                         weak_factory_.GetWeakPtr(), initial_group.value()));
+     }
+   }
+ 
+--- a/chrome/browser/ui/tabs/tab_strip_model.h
++++ b/chrome/browser/ui/tabs/tab_strip_model.h
+@@ -16,6 +16,8 @@
+ #include <variant>
+ #include <vector>
+ 
++#include "base/containers/flat_map.h"
++#include "base/containers/flat_set.h"
+ #include "base/containers/span.h"
+ #include "base/feature_list.h"
+ #include "base/functional/function_ref.h"
+@@ -1328,6 +1330,14 @@ class TabStripModel {
+                            int destination_index,
+                            const std::optional<tab_groups::TabGroupId> group);
+ 
++  // Puts the tab at `index` into a new group titled after the site of
++  // `opener`, for a link opened in the background.
++  tab_groups::TabGroupId StartAutoGroup(int index,
++                                        content::WebContents* opener);
++
++  // Ungroups the last tab of an automatic group.
++  void DissolveAutoGroup(const tab_groups::TabGroupId& group);
++
+   // Sends group notifications for a tab at `index` based on its initial_group
+   // and `final_group` and updates the `group_model_`.
+   void TabGroupStateChanged(
+@@ -1501,6 +1511,14 @@ class TabStripModel {
+   // The model for tab groups hosted within this TabStripModel.
+   std::unique_ptr<TabGroupModel> group_model_;
+ 
++  // Groups started for background links from an ungrouped tab. Such a group is
++  // removed when one tab is left in it.
++  base::flat_set<tab_groups::TabGroupId> auto_groups_;
++
++  // The group that collects the background links of a pinned tab, by the
++  // handle of that tab. A pinned tab cannot join a group itself.
++  base::flat_map<tabs::TabHandle, tab_groups::TabGroupId> pinned_opener_groups_;
++
+   raw_ptr<TabStripModelDelegate> delegate_;
+ 
+   bool tab_strip_ui_was_set_ = false;
+--- a/chrome/browser/ui/tabs/tab_strip_prefs.cc
++++ b/chrome/browser/ui/tabs/tab_strip_prefs.cc
+@@ -41,6 +41,7 @@ void RegisterProfilePrefs(user_prefs::Pr
+   registry->RegisterBooleanPref(prefs::kHeliumZenMode, false);
+   registry->RegisterBooleanPref(prefs::kHeliumZenModeSidebarPinned, false);
+   registry->RegisterBooleanPref(prefs::kHeliumZenModeTopChromePinned, false);
++  registry->RegisterBooleanPref(kGidoraGroupBackgroundLinks, false);
+ }
+ 
+ void MigrateHoverCardMemoryPref(PrefService* local_prefs) {
+--- a/chrome/browser/ui/tabs/tab_strip_prefs.h
++++ b/chrome/browser/ui/tabs/tab_strip_prefs.h
+@@ -21,6 +21,11 @@ enum class TabSearchPosition {
+ };
+ 
+ // Registers Tab Strip specific prefs.
++// A boolean pref set to true if a link opened in a background tab forms a tab
++// group with the tab it was opened from.
++inline constexpr char kGidoraGroupBackgroundLinks[] =
++    "gidora.tabs.group_background_links";
++
+ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
+ 
+ // Ensures the hover card memory usage preference stays disabled if
