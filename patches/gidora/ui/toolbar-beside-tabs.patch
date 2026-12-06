@@ -1,0 +1,1389 @@
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -328,6 +328,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+   (*s_allowlist)[::prefs::kTabCyclingMRU] = settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::tabs::kGidoraGroupBackgroundLinks] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::tabs::kGidoraToolbarBesideTabs] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kHeliumPersistentPins] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kShiftRightClickContextMenu] =
+--- a/chrome/browser/resources/settings/gidora_page/gidora_page.html
++++ b/chrome/browser/resources/settings/gidora_page/gidora_page.html
+@@ -10,6 +10,11 @@
+       label="Group tabs opened in the background"
+       sub-label="A link opened in a background tab forms a group with the page it came from. The group goes away when one tab is left in it.">
+   </settings-toggle-button>
++  <settings-toggle-button id="toolbarBesideTabs" class="hr"
++      pref-key="gidora.tabs.toolbar_beside_vertical_tabs"
++      label="Toolbar beside the vertical tab strip"
++      sub-label="The toolbar joins the page in one card next to the tab strip and takes the color of the top of the page. Applies to new windows.">
++  </settings-toggle-button>
+   <settings-toggle-button id="passwordManager" class="hr"
+       pref-key="credentials_enable_service"
+       label="Built-in password manager"
+--- a/chrome/browser/ui/tabs/tab_strip_prefs.cc
++++ b/chrome/browser/ui/tabs/tab_strip_prefs.cc
+@@ -42,6 +42,7 @@ void RegisterProfilePrefs(user_prefs::Pr
+   registry->RegisterBooleanPref(prefs::kHeliumZenModeSidebarPinned, false);
+   registry->RegisterBooleanPref(prefs::kHeliumZenModeTopChromePinned, false);
+   registry->RegisterBooleanPref(kGidoraGroupBackgroundLinks, false);
++  registry->RegisterBooleanPref(kGidoraToolbarBesideTabs, false);
+ }
+ 
+ void MigrateHoverCardMemoryPref(PrefService* local_prefs) {
+--- a/chrome/browser/ui/tabs/tab_strip_prefs.h
++++ b/chrome/browser/ui/tabs/tab_strip_prefs.h
+@@ -26,6 +26,11 @@ enum class TabSearchPosition {
+ inline constexpr char kGidoraGroupBackgroundLinks[] =
+     "gidora.tabs.group_background_links";
+ 
++// A boolean pref set to true if the toolbar of the vertical layout sits beside
++// the tab strip, above the page only, instead of across the whole window.
++inline constexpr char kGidoraToolbarBesideTabs[] =
++    "gidora.tabs.toolbar_beside_vertical_tabs";
++
+ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
+ 
+ // Ensures the hover card memory usage preference stays disabled if
+--- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
+@@ -53,6 +53,7 @@
+ #include "chrome/browser/ui/views/tabs/organizer/organizer_tray_view.h"
+ #include "ui/base/ui_base_features.h"
+ #include "ui/compositor/layer.h"
++#include "ui/gfx/color_utils.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/geometry/outsets.h"
+ #include "ui/gfx/geometry/rect.h"
+@@ -883,7 +884,10 @@ int BrowserViewTabbedLayoutImpl::GetColl
+   const auto& params = layout_data_->revised_params;
+ 
+   if (delegate().IsToolbarVisible()) {
+-    return GetBoundsWithExclusion(params, views().toolbar).height();
++    return GetBoundsWithExclusion(params, views().toolbar).height() +
++           (IsToolbarInContentsCard()
++                ? MultiContentsView::kWindowEdgeContentInset
++                : 0);
+   }
+ 
+   const auto& exclusion_area = delegate().IsVerticalTabStripRightAligned()
+@@ -894,6 +898,13 @@ int BrowserViewTabbedLayoutImpl::GetColl
+              : base::ClampCeil(exclusion_area.ContentWithPadding().height());
+ }
+ 
++bool BrowserViewTabbedLayoutImpl::IsToolbarInContentsCard() const {
++  return layout_data_->tab_strip_type == TabStripType::kVertical &&
++         !is_fullscreen(layout_data_->window_state) &&
++         IsParentedTo(views().top_container, views().browser_view) &&
++         delegate().IsToolbarBesideVerticalTabStrip();
++}
++
+ gfx::Size BrowserViewTabbedLayoutImpl::GetMinimumSize(
+     const views::View* host) const {
+   auto params = delegate().GetBrowserLayoutParams(/*use_browser_bounds=*/true);
+@@ -1156,6 +1167,9 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+                 0.0f);
+   }
+ 
++  // The top of the card that the toolbar and the page share, if they do.
++  std::optional<int> contents_card_top;
++
+   // When the tabstrip isn't at the top or in constrained widths, the top
+   // container is laid out before all side panels.
+   if (horizontal_layout.force_top_container_to_top &&
+@@ -1163,11 +1177,24 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+     auto& top_container_layout =
+         layout.AddChild(views().top_container, gfx::Rect());
+ 
++    // Helium stretches the toolbar across the window in the vertical layout.
++    // With the Gidora setting on, the toolbar keeps the Chromium place beside
++    // the tab strip, and floats above the frame like the page under it.
++    const bool toolbar_beside_tabs = IsToolbarInContentsCard();
++    BrowserLayoutParams card_params = params;
++    if (toolbar_beside_tabs) {
++      const int inset = MultiContentsView::kWindowEdgeContentInset;
++      card_params.Inset(gfx::Insets::TLBR(inset,
++                                          vertical_right_aligned ? inset : 0, 0,
++                                          vertical_right_aligned ? 0 : inset));
++    }
++
+     // Calculate the params for laying out the top container.
+     const BrowserLayoutParams& parent_params =
+-        layout_data_->tab_strip_type == TabStripType::kVertical
++        layout_data_->tab_strip_type == TabStripType::kVertical &&
++                !toolbar_beside_tabs
+             ? top_container_parent_params
+-            : params;
++            : card_params;
+     auto top_container_params =
+         parent_params.InLocalCoordinates(parent_params.visual_client_area);
+ 
+@@ -1177,7 +1204,7 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+         top_container_local_bounds, parent_params);
+ 
+     if (layout_data_->tab_strip_type == TabStripType::kVertical &&
+-        !zen.floating_vertical_tab_strip) {
++        !zen.floating_vertical_tab_strip && !toolbar_beside_tabs) {
+       auto& top_container_children = top_container_layout.children;
+       auto bookmarks_child = top_container_children.find(views().bookmark_bar);
+       if (bookmarks_child != top_container_children.end() &&
+@@ -1222,6 +1249,9 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+     }
+ 
+     params.SetTop(top_container_layout.bounds.bottom());
++    if (toolbar_beside_tabs) {
++      contents_card_top = top_container_layout.bounds.y();
++    }
+ 
+     if (zen.enabled) {
+       AdjustTopContainerForZenMode(top_container_layout, params,
+@@ -1485,6 +1515,9 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+ 
+   views().multi_contents_view->SetAttachedSideChromeVisibility(
+       leading_side_chrome_attached, trailing_side_chrome_attached);
++  views().multi_contents_view->SetJoinedTopChromeHeight(
++      contents_card_top ? params.visual_client_area.y() - *contents_card_top
++                        : 0);
+ 
+   // Update the multi-contents view about if we will be animating content
+   // bounds. This is to make optimizations during animations e.g. avoid
+@@ -1775,6 +1808,38 @@ void BrowserViewTabbedLayoutImpl::Config
+     const BrowserLayoutParams& params,
+     CustomCornersBackground* background) {
+   CHECK(layout_data_);
++  const bool toolbar_in_contents_card = IsToolbarInContentsCard();
++  background->SetPaintWithNativeFrameMaterials(toolbar_in_contents_card);
++  if (toolbar_in_contents_card) {
++    // Helium gives the toolbar the color of the frame. The card takes the color
++    // of the page when the page offers one. Without it, a veil over the frame
++    // sets the card apart and keeps the hue of the frame.
++    background->SetVisible(true);
++    if (const std::optional<SkColor> page_color =
++            delegate().GetPageToolbarColor()) {
++      background->SetPrimaryColor(
++          CustomCornersBackground::ColorChoiceWithAlpha(*page_color));
++    } else if (color_utils::IsDark(
++                   views().browser_view->GetColorProvider()->GetColor(
++                       kColorToolbar))) {
++      background->SetPrimaryColor(CustomCornersBackground::ColorChoiceWithAlpha(
++          SkColorSetRGB(0x12, 0x12, 0x12), 0.5f));
++    } else {
++      background->SetPrimaryColor(
++          CustomCornersBackground::ColorChoiceWithAlpha(SK_ColorWHITE, 0.7f));
++    }
++    const CustomCornersBackground::Corner corner{
++        CustomCornersBackground::CornerType::kRounded,
++        std::max(GetGenericFrameRadius(),
++                 GetSystemWindowRadius() -
++                     MultiContentsView::kWindowEdgeContentInset)};
++    CustomCornersBackground::Corners corners;
++    corners[CornerOrientation::kTopLeading] = corner;
++    corners[CornerOrientation::kTopTrailing] = corner;
++    background->SetCorners(corners);
++    return;
++  }
++
+   const bool frame_has_top_border = views().browser_view->bounds().y() > 0;
+   const bool zen_mode = delegate().IsZenModeEnabledForLayout();
+   const bool zen_hiding =
+@@ -1822,7 +1887,6 @@ void BrowserViewTabbedLayoutImpl::Config
+   } else {
+     background->SetPrimaryColor(CustomCornersBackground::ToolbarTheme());
+   }
+-
+ }
+ 
+ void BrowserViewTabbedLayoutImpl::OnLayoutParamsChanged(
+--- a/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate.h
++++ b/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate.h
+@@ -5,9 +5,12 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_FRAME_LAYOUT_BROWSER_VIEW_LAYOUT_DELEGATE_H_
+ #define CHROME_BROWSER_UI_VIEWS_FRAME_LAYOUT_BROWSER_VIEW_LAYOUT_DELEGATE_H_
+ 
++#include <optional>
++
+ #include "base/callback_list.h"
+ #include "base/functional/callback_forward.h"
+ #include "chrome/browser/ui/views/frame/layout/browser_view_layout_params.h"
++#include "third_party/skia/include/core/SkColor.h"
+ #include "ui/gfx/native_ui_types.h"
+ #include "ui/views/layout/layout_types.h"
+ 
+@@ -41,6 +44,8 @@ class BrowserViewLayoutDelegate {
+   virtual TabStripType GetTabStripType() const = 0;
+   virtual bool IsVerticalTabStripCollapsed() const = 0;
+   virtual bool IsVerticalTabStripRightAligned() const = 0;
++  virtual bool IsToolbarBesideVerticalTabStrip() const = 0;
++  virtual std::optional<SkColor> GetPageToolbarColor() const = 0;
+   virtual bool ShouldDrawWebAppFrameToolbar() const = 0;
+   virtual bool GetUnframedModeEnabled() const = 0;
+   virtual BrowserLayoutParams GetBrowserLayoutParams(
+--- a/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.cc
+@@ -92,6 +92,15 @@ bool BrowserViewLayoutDelegateImpl::IsVe
+   return browser_view_->IsVerticalTabStripRightAligned();
+ }
+ 
++bool BrowserViewLayoutDelegateImpl::IsToolbarBesideVerticalTabStrip() const {
++  return browser_view_->IsToolbarBesideVerticalTabStrip();
++}
++
++std::optional<SkColor> BrowserViewLayoutDelegateImpl::GetPageToolbarColor()
++    const {
++  return browser_view_->GetPageToolbarColor();
++}
++
+ bool BrowserViewLayoutDelegateImpl::ShouldDrawWebAppFrameToolbar() const {
+   return browser_view_->ShouldDrawWebAppFrameToolbar();
+ }
+--- a/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.h
++++ b/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.h
+@@ -25,6 +25,8 @@ class BrowserViewLayoutDelegateImpl : pu
+   TabStripType GetTabStripType() const override;
+   bool IsVerticalTabStripCollapsed() const override;
+   bool IsVerticalTabStripRightAligned() const override;
++  bool IsToolbarBesideVerticalTabStrip() const override;
++  std::optional<SkColor> GetPageToolbarColor() const override;
+   bool ShouldDrawWebAppFrameToolbar() const override;
+   bool GetUnframedModeEnabled() const override;
+   BrowserLayoutParams GetBrowserLayoutParams(
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -19,6 +19,7 @@
+ #include "chrome/browser/browsing_data/browsing_data_important_sites_util.h"
+ #include "chrome/browser/global_keyboard_shortcuts_mac.h"
+ #include "chrome/browser/media/router/media_router_feature.h"
++#include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/actions/chrome_action_properties.h"
+ #include "chrome/browser/ui/browser_actions.h"
+@@ -29,6 +30,7 @@
+ #import "chrome/browser/ui/cocoa/browser_window_command_handler.h"
+ #import "chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.h"
+ #import "chrome/browser/ui/cocoa/touchbar/browser_window_touch_bar_controller.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/immersive/immersive_mode_controller.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/lens/lens_overlay_entry_point_controller.h"
+@@ -42,13 +44,12 @@
+ #include "chrome/browser/ui/views/frame/browser_frame_view.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/browser_widget.h"
++#include "chrome/browser/ui/views/frame/multi_contents_view.h"
+ #include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
+-#include "chrome/browser/ui/views/web_apps/frame_toolbar/web_app_frame_toolbar_utils.h"
+-#include "chrome/browser/ui/web_applications/app_browser_controller.h"
+-#include "chrome/browser/profiles/profile.h"
+-#include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials_mac.h"
++#include "chrome/browser/ui/views/web_apps/frame_toolbar/web_app_frame_toolbar_utils.h"
++#include "chrome/browser/ui/web_applications/app_browser_controller.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/bookmarks/common/bookmark_pref_names.h"
+@@ -239,6 +240,11 @@ void BrowserNativeWidgetMac::GetWindowFr
+     if (!browser_view_->ShouldDrawTabStrip()) {
+       *titlebar_height += kWebAppMenuMargin * 2;
+     }
++    // The card moves the toolbar down. The traffic lights sit at the middle of
++    // the titlebar, so twice that shift keeps them on the toolbar's line.
++    if (browser_view_->IsToolbarBesideVerticalTabStrip()) {
++      *titlebar_height += MultiContentsView::kWindowEdgeContentInset * 2;
++    }
+   } else {
+     *override_titlebar_height = false;
+     *titlebar_height = 0;
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -182,6 +182,8 @@
+ #include "chrome/browser/ui/views/frame/multi_contents_view.h"
+ #include "chrome/browser/ui/views/frame/multi_contents_view_delegate.h"
+ #include "chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.h"
++#include "chrome/browser/ui/views/frame/page_toolbar_ink.h"
++#include "chrome/browser/ui/views/frame/page_top_color_sampler.h"
+ #include "chrome/browser/ui/views/frame/safe_invoke/safe_invoke.h"
+ #include "chrome/browser/ui/views/frame/scrim_view.h"
+ #include "chrome/browser/ui/views/frame/shadow_overlay_view.h"
+@@ -1635,6 +1637,60 @@ bool BrowserView::IsVerticalTabStripRigh
+   return controller && controller->IsTabStripRightAligned();
+ }
+ 
++bool BrowserView::IsToolbarBesideVerticalTabStrip() const {
++  // Zen mode slides the toolbar and the tab strip, and keeps the Helium
++  // geometry.
++  return ShouldDrawVerticalTabStrip() && !IsZenModeEnabledForLayout() &&
++         GetProfile()->GetPrefs()->GetBoolean(tabs::kGidoraToolbarBesideTabs);
++}
++
++std::optional<SkColor> BrowserView::GetPageToolbarColor() const {
++  return page_toolbar_color_;
++}
++
++void BrowserView::UpdatePageToolbarColor() {
++  content::WebContents* const contents =
++      IsToolbarBesideVerticalTabStrip() ? web_contents() : nullptr;
++  if (contents && !page_top_color_sampler_) {
++    page_top_color_sampler_ =
++        std::make_unique<PageTopColorSampler>(base::BindRepeating(
++            &BrowserView::UpdatePageToolbarColor, base::Unretained(this)));
++  }
++  if (page_top_color_sampler_) {
++    page_top_color_sampler_->SetWebContents(contents);
++  }
++
++  std::optional<SkColor> color;
++  if (contents) {
++    color = page_top_color_sampler_->color();
++    // A new tab has no sample before its first frame.
++    if (!color) {
++      color = contents->GetThemeColor();
++    }
++    if (!color) {
++      color = contents->GetBackgroundColor();
++    }
++    if (color && SkColorGetA(*color) == SK_AlphaTRANSPARENT) {
++      color.reset();
++    }
++    if (color) {
++      color = SkColorSetA(*color, SK_AlphaOPAQUE);
++    }
++  }
++  if (color == page_toolbar_color_) {
++    return;
++  }
++
++  const bool ink_changed = !color || !page_toolbar_color_ ||
++                           IsLightPageToolbarCard(*color) !=
++                               IsLightPageToolbarCard(*page_toolbar_color_);
++  page_toolbar_color_ = color;
++  if (views::Widget* const widget = GetWidget(); widget && ink_changed) {
++    widget->ThemeChanged();
++  }
++  InvalidateLayout();
++}
++
+ bool BrowserView::ShouldDrawWebAppFrameToolbar() const {
+   return !IsUnframedModeEnabled() &&
+          GetFrameView()->ShouldShowWebAppFrameToolbar();
+@@ -2850,6 +2906,8 @@ void BrowserView::OnActiveTabChanged(con
+   UpdateTitleBar();
+ 
+   CHECK_DEREF(TranslateBubbleController::From(browser_.get())).CloseBubble();
++
++  UpdatePageToolbarColor();
+ }
+ 
+ void BrowserView::OnTabDetached(content::WebContents* contents,
+@@ -3749,6 +3807,14 @@ void BrowserView::OnWidgetWindowModalVis
+ #endif
+ }
+ 
++void BrowserView::DidChangeThemeColor() {
++  UpdatePageToolbarColor();
++}
++
++void BrowserView::OnBackgroundColorChanged() {
++  UpdatePageToolbarColor();
++}
++
+ void BrowserView::TitleWasSet(content::NavigationEntry* entry) {
+   UpdateAccessibleNameForRootView();
+ }
+@@ -3760,6 +3826,8 @@ void BrowserView::DidFinishNavigation(
+     return;
+   }
+ 
++  UpdatePageToolbarColor();
++
+   if (AppUsesUnframedMode() && !window_management_subscription_) {
+     SetWindowManagementPermissionSubscriptionForUnframedMode(
+         navigation_handle->GetWebContents());
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -55,6 +55,7 @@
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
++#include "third_party/skia/include/core/SkColor.h"
+ #include "ui/base/accelerators/accelerator.h"
+ #include "ui/base/identifier/typed_identifier.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+@@ -96,6 +97,7 @@ class InfoBarContainerView;
+ class LocationBarView;
+ class MultiContentsView;
+ class OrganizerTrayView;
++class PageTopColorSampler;
+ class ScrimView;
+ class SidePanel;
+ class SidePanelAnimationContentView;
+@@ -364,6 +366,15 @@ class BrowserView : public BrowserWindow
+   // Returns whether vertical tabs are aligned to the right edge.
+   bool IsVerticalTabStripRightAligned() const;
+ 
++  // Returns whether the toolbar sits beside the vertical tab strip and shares
++  // one card with the page.
++  bool IsToolbarBesideVerticalTabStrip() const;
++
++  // Returns the color that the active page offers for the toolbar it shares a
++  // card with: its theme-color meta tag, or else its background. Empty if the
++  // page offers none.
++  std::optional<SkColor> GetPageToolbarColor() const;
++
+   // Returns whether the webapp frame toolbar should be drawn.
+   bool ShouldDrawWebAppFrameToolbar() const;
+ 
+@@ -751,6 +762,15 @@ class BrowserView : public BrowserWindow
+ 
+   // content::WebContentsObserver:
+   void TitleWasSet(content::NavigationEntry* entry) override;
++  void DidChangeThemeColor() override;
++  void OnBackgroundColorChanged() override;
++
++  // Reads the toolbar color of the active page again. Only whether the color
++  // is light or dark is a part of the window's color provider key: a theme
++  // change for each color of each page is too slow.
++  void UpdatePageToolbarColor();
++  std::optional<SkColor> page_toolbar_color_;
++  std::unique_ptr<PageTopColorSampler> page_top_color_sampler_;
+   void DidFinishNavigation(
+       content::NavigationHandle* navigation_handle) override;
+ 
+--- a/chrome/browser/ui/views/frame/contents_container_view.cc
++++ b/chrome/browser/ui/views/frame/contents_container_view.cc
+@@ -332,6 +332,14 @@ void ContentsContainerView::SetBorderRou
+   }
+ }
+ 
++void ContentsContainerView::SetSquareTopCorners(bool square_top_corners) {
++  if (square_top_corners_ == square_top_corners) {
++    return;
++  }
++  square_top_corners_ = square_top_corners;
++  UpdateBorderRoundedCorners();
++}
++
+ void ContentsContainerView::UpdateBorderRoundedCorners() {
+   if (!should_round_contents_) {
+     SetBorderRoundedCornersFrom(rounded_corner_radii_);
+@@ -347,10 +355,14 @@ void ContentsContainerView::UpdateBorder
+       round_bottom_left_window_corner_ ? frame_radius : generic_radius;
+   const int lower_right_radius =
+       round_bottom_right_window_corner_ ? frame_radius : generic_radius;
+-  const int upper_left_radius =
+-      round_top_left_window_corner_ ? frame_radius : generic_radius;
+-  const int upper_right_radius =
+-      round_top_right_window_corner_ ? frame_radius : generic_radius;
++  const int upper_left_radius = square_top_corners_ ? 0
++                                : round_top_left_window_corner_
++                                    ? frame_radius
++                                    : generic_radius;
++  const int upper_right_radius = square_top_corners_ ? 0
++                                 : round_top_right_window_corner_
++                                     ? frame_radius
++                                     : generic_radius;
+ 
+   const gfx::RoundedCornersF container_rounded_corners(
+       upper_left_radius, upper_right_radius, lower_right_radius,
+@@ -358,7 +370,8 @@ void ContentsContainerView::UpdateBorder
+   const int inner_padding = is_in_split_ ? kSplitViewContentPadding
+                                          : ContentsContainerOutline::kThickness;
+   const gfx::RoundedCornersF inner_rounded_corners(
+-      upper_left_radius - inner_padding, upper_right_radius - inner_padding,
++      std::max(0, upper_left_radius - inner_padding),
++      std::max(0, upper_right_radius - inner_padding),
+       lower_right_radius - inner_padding, lower_left_radius - inner_padding);
+ 
+   container_outline_->SetCornerRadii(container_rounded_corners);
+--- a/chrome/browser/ui/views/frame/contents_container_view.h
++++ b/chrome/browser/ui/views/frame/contents_container_view.h
+@@ -143,6 +143,10 @@ class ContentsContainerView : public vie
+ 
+   void SetRoundedCorners(const gfx::RoundedCornersF& corner_radii);
+ 
++  // Keeps the top corners of a rounded page square, for a page that shares one
++  // card with the toolbar above it.
++  void SetSquareTopCorners(bool square_top_corners);
++
+   views::View* GetToastAnchorView() { return toast_anchor_view_; }
+ 
+  private:
+@@ -174,6 +178,7 @@ class ContentsContainerView : public vie
+   bool round_top_right_window_corner_ = false;
+   bool round_bottom_left_window_corner_ = false;
+   bool round_bottom_right_window_corner_ = false;
++  bool square_top_corners_ = false;
+ 
+   raw_ptr<BrowserView> browser_view_ = nullptr;
+ 
+--- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.h
++++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.h
+@@ -102,6 +102,9 @@ class BrowserViewTabbedLayoutImpl : publ
+   OrganizerPanelAnimation CalculateOrganizerPanelAnimation() const;
+   VerticalTabStripAnimation CalculateVerticalTabStripAnimation();
+   int GetCollapsedVerticalTabStripRelativeTop() const;
++  // True if the toolbar sits beside the vertical tab strip and shares one card
++  // with the page. See `BrowserView::IsToolbarBesideVerticalTabStrip()`.
++  bool IsToolbarInContentsCard() const;
+   SeparatorInfo CalculateSeparatorInfo() const;
+   SidePanelContentAnimation CalculateSidePanelContentAnimation() const;
+ 
+--- a/chrome/browser/ui/views/frame/multi_contents_view.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
+@@ -43,7 +43,9 @@
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/common/url_constants.h"
++#include "third_party/skia/include/core/SkClipOp.h"
+ #include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkPath.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/ozone_buildflags.h"
+ #include "ui/compositor/layer.h"
+@@ -52,6 +54,7 @@
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/rect_f.h"
+ #include "ui/gfx/geometry/rounded_corners_f.h"
++#include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/gfx/geometry/vector2d.h"
+ #include "ui/gfx/shadow_value.h"
+ #include "ui/gfx/skia_paint_util.h"
+@@ -72,8 +75,9 @@ constexpr int kContentsShadowBlur = 16;
+ constexpr int kContentsShadowOffsetY = 2;
+ constexpr SkColor kContentsShadowColor = SkColorSetA(SK_ColorBLACK, 0x40);
+ 
+-// Draws the shadow of a single page. The page is opaque and sits above this
+-// view, so only the blurred edge of the shape stays visible.
++// Draws the shadow of the card: a single page, with the toolbar above it when
++// they share the card. The toolbar paints below this view, so the shadow is
++// kept out of the card itself.
+ class ContentsShadowView : public views::View {
+   METADATA_HEADER(ContentsShadowView, views::View)
+ 
+@@ -86,8 +90,11 @@ class ContentsShadowView : public views:
+ 
+   void OnPaint(gfx::Canvas* canvas) override {
+     gfx::RectF shape(GetLocalBounds());
+-    // One more unit keeps the shape under the page at its rounded corners.
+-    shape.Inset(kContentsShadowBlur + 1);
++    shape.Inset(kContentsShadowBlur);
++    canvas->ClipPath(
++        SkPath::RRect(gfx::RectFToSkRect(shape), GetGenericFrameRadius(),
++                      GetGenericFrameRadius()),
++        /*do_anti_alias=*/true, SkClipOp::kDifference);
+     cc::PaintFlags flags;
+     flags.setAntiAlias(true);
+     flags.setColor(kContentsShadowColor);
+@@ -636,6 +643,8 @@ views::ProposedLayout MultiContentsView:
+     available_space.Inset(single_insets);
+   }
+   gfx::Rect shadow_bounds = available_space;
++  shadow_bounds.Outset(
++      gfx::Outsets::TLBR(is_in_split ? 0 : joined_top_chrome_height_, 0, 0, 0));
+   shadow_bounds.Outset(kContentsShadowBlur);
+   layouts.child_layouts.emplace_back(contents_shadow_view_.get(),
+                                      !is_in_split && should_use_rounded_frame,
+@@ -1005,6 +1014,8 @@ void MultiContentsView::UpdateContentsBo
+       contents_container_view->SetRoundedCorners(
+           is_active ? GetBackgroundRadii() : gfx::RoundedCornersF());
+     }
++    contents_container_view->SetSquareTopCorners(!is_in_split &&
++                                                 joined_top_chrome_height_ > 0);
+     contents_container_view->UpdateBorderAndOverlay(
+         is_in_split, should_round_contents, is_active,
+         is_active && active_contents_view_highlighted_,
+@@ -1092,6 +1103,17 @@ void MultiContentsView::SetAttachedSideC
+   InvalidateLayout(/*avoid_propagate_during_layout=*/true);
+ }
+ 
++void MultiContentsView::SetJoinedTopChromeHeight(int height) {
++  if (joined_top_chrome_height_ == height) {
++    return;
++  }
++  joined_top_chrome_height_ = height;
++  MaybeUpdateContentsBorderAndOverlay();
++  // This can be called during BrowserView layout, so protect against creating a
++  // layout loop.
++  InvalidateLayout(/*avoid_propagate_during_layout=*/true);
++}
++
+ void MultiContentsView::SetSplitViewInsets(const gfx::Insets& insets) {
+   if (split_view_insets_ == insets) {
+     return;
+--- a/chrome/browser/ui/views/frame/multi_contents_view.h
++++ b/chrome/browser/ui/views/frame/multi_contents_view.h
+@@ -193,6 +193,9 @@ class MultiContentsView
+                                    bool should_show_top_separator);
+   void SetAttachedSideChromeVisibility(bool leading_attached,
+                                        bool trailing_attached);
++  // Sets the height of the top chrome that shares one card with a single page.
++  // Zero means the page is a card of its own.
++  void SetJoinedTopChromeHeight(int height);
+   void SetSplitViewInsets(const gfx::Insets& insets);
+   const gfx::Insets& split_view_insets_for_testing() const {
+     return split_view_insets_;
+@@ -370,6 +373,7 @@ class MultiContentsView
+   bool is_drag_drop_pref_enabled_ = false;
+   bool is_rounded_frame_pref_enabled_ = false;
+   bool top_edge_attached_to_infobar_ = false;
++  int joined_top_chrome_height_ = 0;
+ 
+   // Maps a container to its current focusable children. This is needed since
+   // for split tabs, some of these webviews are part of the focus helper for the
+--- a/chrome/browser/ui/views/frame/custom_corners.cc
++++ b/chrome/browser/ui/views/frame/custom_corners.cc
+@@ -62,13 +62,16 @@ void CustomCorners::PaintPath(gfx::Canva
+             ? ThemedBackground::ThemeChoice::kToolbarTheme
+             : ThemedBackground::ThemeChoice::kFrameTheme);
+   } else {
+-    ui::ColorId color_id = std::get<ui::ColorId>(color_choice.color);
++    const SkColor color = std::holds_alternative<SkColor>(color_choice.color)
++                              ? std::get<SkColor>(color_choice.color)
++                              : GetView().GetColorProvider()->GetColor(
++                                    std::get<ui::ColorId>(color_choice.color));
+ 
+     cc::PaintFlags flags;
+     flags.setAntiAlias(anti_alias);
+     flags.setStyle(cc::PaintFlags::kFill_Style);
+     flags.setColor(SkColorSetA(
+-        GetView().GetColorProvider()->GetColor(color_id),
++        color,
+         std::clamp(static_cast<int>(255 * color_choice.opacity), 0, 255)));
+     canvas->DrawPath(path, flags);
+   }
+--- a/chrome/browser/ui/views/frame/custom_corners.h
++++ b/chrome/browser/ui/views/frame/custom_corners.h
+@@ -12,6 +12,7 @@
+ #include "base/memory/raw_ref.h"
+ #include "base/scoped_observation.h"
+ #include "base/types/strong_alias.h"
++#include "third_party/skia/include/core/SkColor.h"
+ #include "ui/color/color_id.h"
+ #include "ui/views/view.h"
+ #include "ui/views/view_observer.h"
+@@ -69,7 +70,8 @@ class CustomCorners : public views::View
+   using ToolbarTheme = base::StrongAlias<class ToolbarThemeTag, std::monostate>;
+ 
+   // Specifies which color to be used for the background.
+-  using ColorChoice = std::variant<FrameTheme, ToolbarTheme, ui::ColorId>;
++  using ColorChoice =
++      std::variant<FrameTheme, ToolbarTheme, ui::ColorId, SkColor>;
+ 
+   // Represents a color choice with optional alpha. Special-case logic will be
+   // used to optimize fully opaque and fully transparent surfaces.
+--- a/chrome/browser/ui/views/frame/browser_widget.cc
++++ b/chrome/browser/ui/views/frame/browser_widget.cc
+@@ -10,6 +10,7 @@
+ #include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/metrics/user_metrics.h"
++#include "base/no_destructor.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/app_mode/app_mode_utils.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -21,9 +22,10 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window_state.h"
+-#include "chrome/browser/ui/ui_features.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/immersive/immersive_mode_controller.h"
+ #include "chrome/browser/ui/sessions/session_service_browser_helper.h"
++#include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/unload_controller.h"
+ #include "chrome/browser/ui/views/frame/browser_frame_view.h"
+ #include "chrome/browser/ui/views/frame/browser_native_widget.h"
+@@ -31,16 +33,21 @@
+ #include "chrome/browser/ui/views/frame/browser_root_view.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/glass_frame_service.h"
++#include "chrome/browser/ui/views/frame/page_toolbar_ink.h"
+ #include "chrome/browser/ui/views/frame/system_menu_model_builder.h"
+ #include "chrome/browser/ui/views/frame/top_container_view.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+ #include "chrome/common/chrome_switches.h"
++#include "third_party/skia/include/core/SkColor.h"
+ #include "ui/base/hit_test.h"
+ #include "ui/base/mojom/menu_source_type.mojom-shared.h"
+ #include "ui/base/mojom/window_show_state.mojom.h"
+ #include "ui/base/ui_base_features.h"
++#include "ui/color/color_mixer.h"
++#include "ui/color/color_provider.h"
+ #include "ui/color/color_provider_key.h"
++#include "ui/color/color_recipe.h"
+ #include "ui/views/controls/menu/menu_runner.h"
+ #include "ui/views/input_protection/widget_stationarity_monitor.h"
+ #include "ui/views/widget/native_widget.h"
+@@ -66,6 +73,42 @@
+ #endif
+ namespace {
+ 
++// Gives the toolbar buttons the ink that reads on a toolbar card in the color
++// of the page. There is one supplier for light cards and one for dark cards,
++// so the window has two more color providers, not one for each page color. The
++// omnibox is not here: its popup is a child widget, gets the same key and has
++// a surface in the theme colors.
++class PageToolbarColorMixers
++    : public ui::ColorProviderKey::InitializerSupplier {
++ public:
++  static PageToolbarColorMixers* Get(bool light_card) {
++    static base::NoDestructor<PageToolbarColorMixers> light(true);
++    static base::NoDestructor<PageToolbarColorMixers> dark(false);
++    return light_card ? light.get() : dark.get();
++  }
++
++  explicit PageToolbarColorMixers(bool light_card)
++      : ink_(GetPageToolbarInk(light_card)) {}
++
++  void AddColorMixers(ui::ColorProvider* provider,
++                      const ui::ColorProviderKey& key) const override {
++    ui::ColorMixer& mixer = provider->AddMixer();
++    mixer[kColorToolbarButtonIcon] = {ink_.icon};
++    mixer[kColorToolbarButtonIconHovered] = {ink_.icon};
++    mixer[kColorToolbarButtonIconPressed] = {ink_.icon};
++    mixer[kColorToolbarButtonIconInactive] = {ink_.disabled_icon};
++    mixer[kColorToolbarButtonIconDisabled] = {ink_.disabled_icon};
++    mixer[kColorToolbarButtonText] = {ink_.text};
++    mixer[kColorToolbarText] = {ink_.text};
++    mixer[kColorToolbarInkDropHover] = {ink_.hover};
++    mixer[kColorToolbarInkDropRipple] = {ink_.pressed};
++    mixer[kColorToolbarSeparator] = {ink_.separator};
++  }
++
++ private:
++  const PageToolbarInk ink_;
++};
++
+ // Helper to track whether a ThemeChange event has been received by the widget.
+ class ThemeChangedObserver : public views::WidgetObserver {
+  public:
+@@ -499,6 +542,10 @@ ui::ColorProviderKey BrowserWidget::GetC
+           web_app::AppBrowserController::From(browser_view_->browser())) {
+     key.app_controller = app_controller;
+     key.app_background_color = app_controller->GetBackgroundColor();
++  } else if (const std::optional<SkColor> page_color =
++                 browser_view_->GetPageToolbarColor()) {
++    key.app_controller =
++        PageToolbarColorMixers::Get(IsLightPageToolbarCard(*page_color));
+   }
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -711,7 +711,10 @@ source_set("windows_icon_painter") {
+ # into the browser view can depend on it without depending on :ui, which would
+ # be circular for the many targets that :ui itself depends on.
+ source_set("browser_view_header") {
+-  public = [ "browser_view.h" ]
++  public = [
++    "browser_view.h",
++    "page_toolbar_ink.h",
++  ]
+   public_deps = [
+     ":app_menu_button_observer",
+     ":browser_view_layout_params",
+@@ -756,7 +759,11 @@ source_set("browser_view_header") {
+ }
+ 
+ source_set("browser_view") {
+-  sources = [ "browser_view.cc" ]
++  sources = [
++    "browser_view.cc",
++    "page_top_color_sampler.cc",
++    "page_top_color_sampler.h",
++  ]
+   public_deps = [ ":browser_view_header" ]
+   deps = [
+     ":app_menu_button",
+@@ -964,6 +971,7 @@ source_set("browser_view") {
+     "//components/user_education/common:features",
+     "//components/user_education/views",
+     "//components/version_info:channel",
++    "//components/viz/common",
+     "//components/web_modal",
+     "//content/public/browser",
+     "//content/public/common",
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/page_toolbar_ink.h
+@@ -0,0 +1,51 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_FRAME_PAGE_TOOLBAR_INK_H_
++#define CHROME_BROWSER_UI_VIEWS_FRAME_PAGE_TOOLBAR_INK_H_
++
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/gfx/color_utils.h"
++
++// The colors of text, icons and their states on a toolbar card that takes the
++// color of the page. All of them are translucent, so they depend only on
++// whether the card is light or dark.
++struct PageToolbarInk {
++  SkColor text;
++  SkColor secondary_text;
++  SkColor icon;
++  SkColor disabled_icon;
++  SkColor hover;
++  SkColor pressed;
++  SkColor separator;
++};
++
++inline bool IsLightPageToolbarCard(SkColor card) {
++  return !color_utils::IsDark(card);
++}
++
++inline PageToolbarInk GetPageToolbarInk(bool light_card) {
++  if (light_card) {
++    return {.text = SkColorSetA(SK_ColorBLACK, 0xE6),
++            .secondary_text = SkColorSetA(SK_ColorBLACK, 0x80),
++            .icon = SkColorSetA(SK_ColorBLACK, 0xC6),
++            .disabled_icon = SkColorSetA(SK_ColorBLACK, 0x40),
++            .hover = SkColorSetA(SK_ColorBLACK, 0x12),
++            .pressed = SkColorSetA(SK_ColorBLACK, 0x1F),
++            .separator = SkColorSetA(SK_ColorBLACK, 0x1A)};
++  }
++  return {.text = SK_ColorWHITE,
++          .secondary_text = SkColorSetA(SK_ColorWHITE, 0x99),
++          .icon = SkColorSetA(SK_ColorWHITE, 0xD9),
++          .disabled_icon = SkColorSetA(SK_ColorWHITE, 0x4D),
++          .hover = SkColorSetA(SK_ColorWHITE, 0x24),
++          .pressed = SkColorSetA(SK_ColorWHITE, 0x38),
++          .separator = SkColorSetA(SK_ColorWHITE, 0x1F)};
++}
++
++inline PageToolbarInk GetPageToolbarInkOn(SkColor card) {
++  return GetPageToolbarInk(IsLightPageToolbarCard(card));
++}
++
++#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_PAGE_TOOLBAR_INK_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/page_top_color_sampler.cc
+@@ -0,0 +1,254 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/frame/page_top_color_sampler.h"
++
++#include <algorithm>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/task/bind_post_task.h"
++#include "components/viz/common/frame_sinks/copy_output_result.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/visibility.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "third_party/blink/public/common/input/web_input_event.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/size.h"
++
++namespace {
++
++// A thin line at the top edge of a page must not win over the header below it.
++constexpr int kBandHeight = 10;
++
++constexpr base::TimeDelta kPaintDelay = base::Milliseconds(50);
++constexpr base::TimeDelta kSettleDelay = base::Milliseconds(300);
++constexpr base::TimeDelta kLateDelay = base::Seconds(2);
++constexpr base::TimeDelta kScrollInterval = base::Milliseconds(150);
++
++class SampledTopColor : public content::WebContentsUserData<SampledTopColor> {
++ public:
++  std::optional<SkColor> color;
++
++ private:
++  friend class content::WebContentsUserData<SampledTopColor>;
++
++  explicit SampledTopColor(content::WebContents* contents)
++      : content::WebContentsUserData<SampledTopColor>(*contents) {}
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(SampledTopColor);
++
++// The mean color of the most frequent of 4096 color buckets. A mean of all
++// pixels gives a color that the band does not have when the band holds text or
++// a logo.
++std::optional<SkColor> DominantColor(const SkBitmap& bitmap) {
++  if (bitmap.drawsNothing()) {
++    return std::nullopt;
++  }
++
++  struct Bucket {
++    int count = 0;
++    int red = 0;
++    int green = 0;
++    int blue = 0;
++  };
++  std::vector<Bucket> buckets(4096);
++  const int step = std::max(1, bitmap.width() / 256);
++  for (int y = 0; y < bitmap.height(); ++y) {
++    for (int x = 0; x < bitmap.width(); x += step) {
++      const SkColor color = bitmap.getColor(x, y);
++      Bucket& bucket =
++          buckets[(SkColorGetR(color) >> 4) << 8 |
++                  (SkColorGetG(color) >> 4) << 4 | SkColorGetB(color) >> 4];
++      ++bucket.count;
++      bucket.red += SkColorGetR(color);
++      bucket.green += SkColorGetG(color);
++      bucket.blue += SkColorGetB(color);
++    }
++  }
++
++  const Bucket& best = *std::ranges::max_element(buckets, {}, &Bucket::count);
++  return SkColorSetRGB(best.red / best.count, best.green / best.count,
++                       best.blue / best.count);
++}
++
++}  // namespace
++
++PageTopColorSampler::PageTopColorSampler(
++    base::RepeatingClosure on_color_changed)
++    : on_color_changed_(std::move(on_color_changed)) {}
++
++PageTopColorSampler::~PageTopColorSampler() {
++  StopObservingWidget();
++}
++
++void PageTopColorSampler::SetWebContents(content::WebContents* contents) {
++  if (contents == web_contents()) {
++    return;
++  }
++
++  weak_factory_.InvalidateWeakPtrs();
++  scroll_timer_.Stop();
++  settle_timer_.Stop();
++  late_timer_.Stop();
++  StopObservingWidget();
++  Observe(contents);
++  if (!contents) {
++    return;
++  }
++
++  ObserveMainFrameWidget();
++  Sample();
++  // A tab that was hidden can still show its old frame.
++  SampleAfter(kSettleDelay);
++}
++
++std::optional<SkColor> PageTopColorSampler::color() const {
++  if (!web_contents()) {
++    return std::nullopt;
++  }
++  const SampledTopColor* const sampled =
++      SampledTopColor::FromWebContents(web_contents());
++  return sampled ? sampled->color : std::nullopt;
++}
++
++void PageTopColorSampler::DidFinishNavigation(
++    content::NavigationHandle* navigation_handle) {
++  if (!navigation_handle->IsInPrimaryMainFrame() ||
++      !navigation_handle->HasCommitted()) {
++    return;
++  }
++
++  ObserveMainFrameWidget();
++  SampleAfter(kSettleDelay);
++}
++
++void PageTopColorSampler::DidFirstVisuallyNonEmptyPaint() {
++  SampleAfter(kPaintDelay);
++}
++
++void PageTopColorSampler::DidStopLoading() {
++  SampleAfter(kPaintDelay);
++  late_timer_.Start(FROM_HERE, kLateDelay, this, &PageTopColorSampler::Sample);
++}
++
++void PageTopColorSampler::DidChangeThemeColor() {
++  SampleAfter(kPaintDelay);
++}
++
++void PageTopColorSampler::OnBackgroundColorChanged() {
++  SampleAfter(kPaintDelay);
++}
++
++void PageTopColorSampler::WebContentsDestroyed() {
++  StopObservingWidget();
++}
++
++void PageTopColorSampler::RenderWidgetHostDestroyed(
++    content::RenderWidgetHost* host) {
++  if (host == observed_host_) {
++    StopObservingWidget();
++  }
++}
++
++void PageTopColorSampler::OnInputEvent(const content::RenderWidgetHost& host,
++                                       const blink::WebInputEvent& event,
++                                       input::InputEventSource source) {
++  switch (event.GetType()) {
++    case blink::WebInputEvent::Type::kMouseWheel:
++    case blink::WebInputEvent::Type::kGestureScrollUpdate:
++    case blink::WebInputEvent::Type::kGestureScrollEnd:
++    case blink::WebInputEvent::Type::kMouseUp:
++    case blink::WebInputEvent::Type::kKeyUp:
++      break;
++    default:
++      return;
++  }
++
++  if (!scroll_timer_.IsRunning()) {
++    scroll_timer_.Start(FROM_HERE, kScrollInterval, this,
++                        &PageTopColorSampler::Sample);
++  }
++  SampleAfter(kSettleDelay);
++}
++
++void PageTopColorSampler::ObserveMainFrameWidget() {
++  content::RenderWidgetHost* const host =
++      web_contents()->GetPrimaryMainFrame()->GetRenderWidgetHost();
++  if (host == observed_host_) {
++    return;
++  }
++
++  StopObservingWidget();
++  observed_host_ = host;
++  if (observed_host_) {
++    observed_host_->AddInputEventObserver(this);
++    observed_host_->AddObserver(this);
++  }
++}
++
++void PageTopColorSampler::StopObservingWidget() {
++  if (!observed_host_) {
++    return;
++  }
++
++  observed_host_->RemoveInputEventObserver(this);
++  observed_host_->RemoveObserver(this);
++  observed_host_ = nullptr;
++}
++
++void PageTopColorSampler::SampleAfter(base::TimeDelta delay) {
++  settle_timer_.Start(FROM_HERE, delay, this, &PageTopColorSampler::Sample);
++}
++
++void PageTopColorSampler::Sample() {
++  content::WebContents* const contents = web_contents();
++  if (!contents || contents->GetVisibility() != content::Visibility::VISIBLE) {
++    return;
++  }
++
++  content::RenderWidgetHostView* const view =
++      contents->GetRenderWidgetHostView();
++  if (!view || !view->IsSurfaceAvailableForCopy()) {
++    return;
++  }
++
++  const gfx::Rect band(view->GetViewBounds().width(), kBandHeight);
++  if (band.IsEmpty()) {
++    return;
++  }
++
++  view->CopyFromSurface(
++      band, gfx::Size(), base::TimeDelta(),
++      base::BindPostTaskToCurrentDefault(base::BindOnce(
++          &PageTopColorSampler::OnSampled, weak_factory_.GetWeakPtr())));
++}
++
++void PageTopColorSampler::OnSampled(
++    const content::CopyFromSurfaceResult& result) {
++  if (!web_contents() || !result.has_value()) {
++    return;
++  }
++
++  const std::optional<SkColor> color = DominantColor(result->bitmap);
++  if (!color) {
++    return;
++  }
++
++  SampledTopColor* const sampled =
++      SampledTopColor::GetOrCreateForWebContents(web_contents());
++  if (sampled->color == color) {
++    return;
++  }
++
++  sampled->color = color;
++  on_color_changed_.Run();
++}
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/page_top_color_sampler.h
+@@ -0,0 +1,77 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_FRAME_PAGE_TOP_COLOR_SAMPLER_H_
++#define CHROME_BROWSER_UI_VIEWS_FRAME_PAGE_TOP_COLOR_SAMPLER_H_
++
++#include <optional>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "content/public/browser/render_widget_host.h"
++#include "content/public/browser/render_widget_host_observer.h"
++#include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "third_party/skia/include/core/SkColor.h"
++
++// Reads the dominant color of the band of pixels at the top edge of a page. It
++// reads the rendered page, because the page can show a banner or a header in a
++// color that neither `theme-color` nor the CSS background names. It samples
++// after a load, a navigation and input that can move or restyle the page.
++class PageTopColorSampler
++    : public content::WebContentsObserver,
++      public content::RenderWidgetHost::InputEventObserver,
++      public content::RenderWidgetHostObserver {
++ public:
++  explicit PageTopColorSampler(base::RepeatingClosure on_color_changed);
++  PageTopColorSampler(const PageTopColorSampler&) = delete;
++  PageTopColorSampler& operator=(const PageTopColorSampler&) = delete;
++  ~PageTopColorSampler() override;
++
++  // Samples `contents` from now on, or nothing when `contents` is null.
++  void SetWebContents(content::WebContents* contents);
++
++  // The last sample of the current contents. The sample stays with the
++  // contents, so a tab has its color again as soon as it is active.
++  std::optional<SkColor> color() const;
++
++  // content::WebContentsObserver:
++  void DidFinishNavigation(
++      content::NavigationHandle* navigation_handle) override;
++  void DidFirstVisuallyNonEmptyPaint() override;
++  void DidStopLoading() override;
++  void DidChangeThemeColor() override;
++  void OnBackgroundColorChanged() override;
++  void WebContentsDestroyed() override;
++
++  // content::RenderWidgetHostObserver:
++  void RenderWidgetHostDestroyed(content::RenderWidgetHost* host) override;
++
++  // content::RenderWidgetHost::InputEventObserver:
++  void OnInputEvent(const content::RenderWidgetHost& host,
++                    const blink::WebInputEvent& event,
++                    input::InputEventSource source) override;
++
++ private:
++  void ObserveMainFrameWidget();
++  void StopObservingWidget();
++  void SampleAfter(base::TimeDelta delay);
++  void Sample();
++  void OnSampled(const content::CopyFromSurfaceResult& result);
++
++  base::RepeatingClosure on_color_changed_;
++  raw_ptr<content::RenderWidgetHost> observed_host_ = nullptr;
++  // Limits the samples while a scroll runs.
++  base::OneShotTimer scroll_timer_;
++  // Samples when the page is at rest again.
++  base::OneShotTimer settle_timer_;
++  // Samples what the page added after its load.
++  base::OneShotTimer late_timer_;
++  base::WeakPtrFactory<PageTopColorSampler> weak_factory_{this};
++};
++
++#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_PAGE_TOP_COLOR_SAMPLER_H_
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -62,6 +62,7 @@
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
+ #include "chrome/browser/ui/views/chrome_typography.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/page_toolbar_ink.h"
+ #include "chrome/browser/ui/views/location_bar/content_setting_image_view.h"
+ #include "chrome/browser/ui/views/location_bar/extension_debugger_warning_view.h"
+ #include "chrome/browser/ui/views/location_bar/location_bar_layout.h"
+@@ -83,6 +84,7 @@
+ #include "chrome/browser/ui/views/omnibox/omnibox_popup_webui_content.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_view_views.h"
+ #include "chrome/browser/ui/views/page_action/page_action_container_view.h"
++#include "chrome/browser/ui/views/page_action/page_action_view.h"
+ #include "chrome/browser/ui/views/page_action/page_action_view_params.h"
+ #include "chrome/browser/ui/views/page_info/page_info_bubble_specification.h"
+ #include "chrome/browser/ui/views/page_info/page_info_bubble_view.h"
+@@ -699,6 +701,22 @@ OmniboxPopupPresenterDelegate* LocationB
+   return this;
+ }
+ 
++std::optional<SkColor> LocationBarView::GetRestingPageCardColor() const {
++  const OmniboxController* const controller = GetOmniboxController();
++  if (is_popup_mode_ || !browser_ || !controller) {
++    return std::nullopt;
++  }
++
++  const OmniboxEditModel* const model = controller->edit_model();
++  if (model->is_caret_visible() || model->user_input_in_progress()) {
++    return std::nullopt;
++  }
++
++  const BrowserView* const browser_view =
++      BrowserView::GetBrowserViewForBrowser(browser_);
++  return browser_view ? browser_view->GetPageToolbarColor() : std::nullopt;
++}
++
+ OmniboxController* LocationBarView::GetOmniboxController() {
+   return omnibox_controller_.get();
+ }
+@@ -1100,8 +1118,10 @@ void LocationBarView::OnThemeChanged() {
+     return;
+   }
+ 
+-  const SkColor icon_color =
+-      GetColorProvider()->GetColor(kColorOmniboxActionIcon);
++  SkColor icon_color = GetColorProvider()->GetColor(kColorOmniboxActionIcon);
++  if (const std::optional<SkColor> page_card = GetRestingPageCardColor()) {
++    icon_color = GetPageToolbarInkOn(*page_card).icon;
++  }
+   for (ContentSettingImageView* image_view : content_setting_views_) {
+     image_view->SetIconColor(icon_color);
+   }
+@@ -1255,6 +1275,10 @@ gfx::Size LocationBarView::PreferredSize
+ }
+ 
+ SkColor LocationBarView::GetIconLabelBubbleSurroundingForegroundColor() const {
++  if (const std::optional<SkColor> page_card = GetRestingPageCardColor()) {
++    return GetPageToolbarInkOn(*page_card).icon;
++  }
++
+   // If keyword mode is active, then override the "surrounding foreground color"
+   // to ensure that the keyword mode separator has a distinct color. Otherwise,
+   // fall back to the usual omnibox text color to ensure UI consistency.
+@@ -1271,6 +1295,10 @@ SkAlpha LocationBarView::GetIconLabelBub
+ }
+ 
+ SkColor LocationBarView::GetIconLabelBubbleBackgroundColor() const {
++  if (const std::optional<SkColor> page_card = GetRestingPageCardColor()) {
++    return *page_card;
++  }
++
+   return GetColorProvider()->GetColor(kColorLocationBarBackground);
+ }
+ 
+@@ -1465,6 +1493,31 @@ gfx::Rect LocationBarView::GetLocalBound
+ }
+ 
+ void LocationBarView::RefreshBackground() {
++  const std::optional<SkColor> page_card = GetRestingPageCardColor();
++  const std::optional<bool> on_light_card =
++      page_card ? std::optional<bool>(IsLightPageToolbarCard(*page_card))
++                : std::nullopt;
++  if (IsInitialized() && on_light_card != resting_on_light_card_) {
++    resting_on_light_card_ = on_light_card;
++    // The views that hold a color of their own read it again. A theme change
++    // of the whole window for a focus change is too slow.
++    if (omnibox_view_) {
++      omnibox_view_->EmphasizeURLComponents();
++    }
++    location_icon_view_->OnThemeChanged();
++    if (page_action_container_) {
++      for (views::View* child : page_action_container_->children()) {
++        if (auto* const page_action =
++                views::AsViewClass<page_actions::PageActionView>(child)) {
++          page_action->OnThemeChanged();
++        }
++      }
++    }
++    // Also refreshes the background.
++    OnThemeChanged();
++    return;
++  }
++
+   const double opacity = hover_animation_.GetCurrentValue();
+   const bool is_caret_visible =
+       GetOmniboxController()->edit_model()->is_caret_visible();
+@@ -1477,6 +1530,10 @@ void LocationBarView::RefreshBackground(
+   SkColor normal = color_provider->GetColor(kColorLocationBarBackground);
+   SkColor hovered =
+       color_provider->GetColor(kColorLocationBarBackgroundHovered);
++  if (on_light_card) {
++    hovered = GetPageToolbarInk(*on_light_card).hover;
++    normal = SkColorSetA(hovered, SK_AlphaTRANSPARENT);
++  }
+ 
+   background_color_ = gfx::Tween::ColorValueBetween(opacity, normal, hovered);
+   if (is_caret_visible) {
+@@ -2425,6 +2482,9 @@ SkColor LocationBarView::GetSecurityChip
+   ui::ColorId id = kColorOmniboxText;
+   if (security_level == security_state::DANGEROUS) {
+     id = kColorOmniboxSecurityChipDangerous;
++  } else if (const std::optional<SkColor> page_card =
++                 GetRestingPageCardColor()) {
++    return GetPageToolbarInkOn(*page_card).text;
+   }
+ 
+   return GetColorProvider()->GetColor(id);
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.h
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.h
+@@ -8,6 +8,7 @@
+ #include <stddef.h>
+ 
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+@@ -305,6 +306,12 @@ class LocationBarView
+   // presentation_receiver_window_view is about to be sunsetted in a year or so.
+   BrowserWindowInterface* browser() { return browser_; }
+ 
++  // The color of the toolbar card under the location bar, when the card takes
++  // the color of the page and the location bar is at rest: no caret and no
++  // user input. Then the location bar has no plate, and its text and icons
++  // take the ink of the card.
++  std::optional<SkColor> GetRestingPageCardColor() const;
++
+   // LocationIconView::Delegate:
+   const LocationBarModel* GetLocationBarModel() const override;
+   bool IsEditingOrEmpty() const override;
+@@ -624,6 +631,10 @@ class LocationBarView
+   // Animation to change whole location bar background color on hover.
+   gfx::SlideAnimation hover_animation_{this};
+ 
++  // Whether the page card was light or dark at the last RefreshBackground()
++  // at rest on the card.
++  std::optional<bool> resting_on_light_card_;
++
+   // Whether we're in popup mode (i.e. location bar is situated within a popup
+   // window). This value also controls whether the location bar is read-only.
+   const bool is_popup_mode_;
+--- a/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
++++ b/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
+@@ -58,6 +58,7 @@
+ #include "chrome/browser/ui/view_ids.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
+ #include "chrome/browser/ui/views/frame/contents_web_view.h"
++#include "chrome/browser/ui/views/frame/page_toolbar_ink.h"
+ #include "chrome/browser/ui/views/location_bar/icon_label_bubble_view.h"
+ #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_placeholder_util.h"
+@@ -1418,8 +1419,15 @@ int OmniboxViewViews::GetOmniboxTextLeng
+ }
+ 
+ void OmniboxViewViews::SetEmphasis(bool emphasize, const gfx::Range& range) {
+-  const SkColor color = GetColorProvider()->GetColor(
++  SkColor color = GetColorProvider()->GetColor(
+       emphasize ? kColorOmniboxText : kColorOmniboxTextDimmed);
++  if (location_bar_view_) {
++    if (const std::optional<SkColor> page_card =
++            location_bar_view_->GetRestingPageCardColor()) {
++      const PageToolbarInk ink = GetPageToolbarInkOn(*page_card);
++      color = emphasize ? ink.text : ink.secondary_text;
++    }
++  }
+   if (range.IsValid()) {
+     ApplyColor(color, range);
+   } else {

@@ -33,3 +33,4 @@ gidora/settings/gidora-version-in-about.patch
 gidora/ui/floating-contents.patch
 gidora/ui/native-frame-materials-default.patch
 gidora/ui/group-background-links.patch
+gidora/ui/toolbar-beside-tabs.patch
