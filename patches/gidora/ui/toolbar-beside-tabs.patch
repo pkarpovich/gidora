@@ -453,7 +453,27 @@
  
 --- a/chrome/browser/ui/views/frame/contents_container_view.cc
 +++ b/chrome/browser/ui/views/frame/contents_container_view.cc
-@@ -332,6 +332,14 @@ void ContentsContainerView::SetBorderRou
+@@ -232,8 +232,8 @@ void ContentsContainerView::UpdateBorder
+             kSplitViewContentPadding + ContentsContainerOutline::kThickness)));
+       } else {
+         // Reserve the stroke inside the container's existing outer margin.
+-        SetBorder(views::CreateEmptyBorder(
+-            gfx::Insets(ContentsContainerOutline::kThickness)));
++        SetBorder(
++            views::CreateEmptyBorder(gfx::Insets(GetSingleOutlineThickness())));
+       }
+     }
+     if (split_changed || rounded_contents_changed || corner_state_changed) {
+@@ -242,7 +242,7 @@ void ContentsContainerView::UpdateBorder
+ 
+     if (is_in_split) {
+       container_outline_->UpdateState(is_active, is_highlighted);
+-    } else if (browser_view_->GetIsNormalType()) {
++    } else if (browser_view_->GetIsNormalType() && !square_top_corners_) {
+       container_outline_->UpdateState(false, kColorToolbarContentAreaSeparator);
+     } else {
+       container_outline_->SetVisible(false);
+@@ -332,6 +332,25 @@ void ContentsContainerView::SetBorderRou
    }
  }
  
@@ -462,13 +482,24 @@
 +    return;
 +  }
 +  square_top_corners_ = square_top_corners;
++  if (should_round_contents_ && !is_in_split_) {
++    SetBorder(
++        views::CreateEmptyBorder(gfx::Insets(GetSingleOutlineThickness())));
++    if (square_top_corners_) {
++      container_outline_->SetVisible(false);
++    }
++  }
 +  UpdateBorderRoundedCorners();
++}
++
++int ContentsContainerView::GetSingleOutlineThickness() const {
++  return square_top_corners_ ? 0 : ContentsContainerOutline::kThickness;
 +}
 +
  void ContentsContainerView::UpdateBorderRoundedCorners() {
    if (!should_round_contents_) {
      SetBorderRoundedCornersFrom(rounded_corner_radii_);
-@@ -347,10 +355,14 @@ void ContentsContainerView::UpdateBorder
+@@ -347,18 +366,23 @@ void ContentsContainerView::UpdateBorder
        round_bottom_left_window_corner_ ? frame_radius : generic_radius;
    const int lower_right_radius =
        round_bottom_right_window_corner_ ? frame_radius : generic_radius;
@@ -487,9 +518,11 @@
  
    const gfx::RoundedCornersF container_rounded_corners(
        upper_left_radius, upper_right_radius, lower_right_radius,
-@@ -358,7 +370,8 @@ void ContentsContainerView::UpdateBorder
-   const int inner_padding = is_in_split_ ? kSplitViewContentPadding
-                                          : ContentsContainerOutline::kThickness;
+       lower_left_radius);
+-  const int inner_padding = is_in_split_ ? kSplitViewContentPadding
+-                                         : ContentsContainerOutline::kThickness;
++  const int inner_padding =
++      is_in_split_ ? kSplitViewContentPadding : GetSingleOutlineThickness();
    const gfx::RoundedCornersF inner_rounded_corners(
 -      upper_left_radius - inner_padding, upper_right_radius - inner_padding,
 +      std::max(0, upper_left_radius - inner_padding),
@@ -499,18 +532,28 @@
    container_outline_->SetCornerRadii(container_rounded_corners);
 --- a/chrome/browser/ui/views/frame/contents_container_view.h
 +++ b/chrome/browser/ui/views/frame/contents_container_view.h
-@@ -143,6 +143,10 @@ class ContentsContainerView : public vie
+@@ -143,6 +143,11 @@ class ContentsContainerView : public vie
  
    void SetRoundedCorners(const gfx::RoundedCornersF& corner_radii);
  
-+  // Keeps the top corners of a rounded page square, for a page that shares one
-+  // card with the toolbar above it.
++  // Keeps the top corners of a rounded page square and drops its outline, for
++  // a page that shares one card with the toolbar above it. The toolbar part of
++  // the card has no outline, and the page must be as wide as the toolbar.
 +  void SetSquareTopCorners(bool square_top_corners);
 +
    views::View* GetToastAnchorView() { return toast_anchor_view_; }
  
   private:
-@@ -174,6 +178,7 @@ class ContentsContainerView : public vie
+@@ -168,12 +173,16 @@ class ContentsContainerView : public vie
+   views::ProposedLayout CalculateProposedLayout(
+       const views::SizeBounds& size_bounds) const override;
+ 
++  // The room for the outline stroke around a single page.
++  int GetSingleOutlineThickness() const;
++
+   bool is_in_split_ = false;
+   bool should_round_contents_ = false;
+   bool round_top_left_window_corner_ = false;
    bool round_top_right_window_corner_ = false;
    bool round_bottom_left_window_corner_ = false;
    bool round_bottom_right_window_corner_ = false;
@@ -806,6 +849,22 @@
      "//components/web_modal",
      "//content/public/browser",
      "//content/public/common",
+@@ -1943,6 +1951,7 @@ if (is_mac) {
+     public_deps = [
+       ":browser_frame_view",
+       "//base",
++      "//chrome/browser/ui/animation",
+       "//chrome/browser/web_applications",
+       "//components/prefs",
+       "//ui/gfx/geometry",
+@@ -1971,6 +1980,7 @@ if (is_mac) {
+       "//chrome/browser/ui/exclusive_access",
+       "//chrome/browser/ui/immersive:immersive_mode_controller",
+       "//chrome/browser/ui/tabs",
++      "//chrome/browser/ui/views/animations",
+       "//chrome/browser/ui/views/bookmarks",
+       "//chrome/browser/ui/views/tabs:tab_strip",
+       "//chrome/browser/ui/views/toolbar",
 --- /dev/null
 +++ b/chrome/browser/ui/views/frame/page_toolbar_ink.h
 @@ -0,0 +1,51 @@
@@ -862,7 +921,7 @@
 +#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_PAGE_TOOLBAR_INK_H_
 --- /dev/null
 +++ b/chrome/browser/ui/views/frame/page_top_color_sampler.cc
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,265 @@
 +// Copyright 2026 The Gidora Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -883,6 +942,8 @@
 +#include "content/public/browser/web_contents_user_data.h"
 +#include "third_party/blink/public/common/input/web_input_event.h"
 +#include "third_party/skia/include/core/SkBitmap.h"
++#include "third_party/skia/include/core/SkColorSpace.h"
++#include "third_party/skia/include/core/SkImageInfo.h"
 +#include "ui/gfx/geometry/rect.h"
 +#include "ui/gfx/geometry/size.h"
 +
@@ -919,6 +980,15 @@
 +    return std::nullopt;
 +  }
 +
++  // The copy has the color space of the display, and the card is painted from
++  // sRGB values.
++  SkBitmap srgb;
++  if (!srgb.tryAllocPixels(
++          bitmap.info().makeColorSpace(SkColorSpace::MakeSRGB())) ||
++      !bitmap.readPixels(srgb.pixmap())) {
++    return std::nullopt;
++  }
++
 +  struct Bucket {
 +    int count = 0;
 +    int red = 0;
@@ -926,10 +996,10 @@
 +    int blue = 0;
 +  };
 +  std::vector<Bucket> buckets(4096);
-+  const int step = std::max(1, bitmap.width() / 256);
-+  for (int y = 0; y < bitmap.height(); ++y) {
-+    for (int x = 0; x < bitmap.width(); x += step) {
-+      const SkColor color = bitmap.getColor(x, y);
++  const int step = std::max(1, srgb.width() / 256);
++  for (int y = 0; y < srgb.height(); ++y) {
++    for (int x = 0; x < srgb.width(); x += step) {
++      const SkColor color = srgb.getColor(x, y);
 +      Bucket& bucket =
 +          buckets[(SkColorGetR(color) >> 4) << 8 |
 +                  (SkColorGetG(color) >> 4) << 4 | SkColorGetB(color) >> 4];
@@ -1387,3 +1457,149 @@
    if (range.IsValid()) {
      ApplyColor(color, range);
    } else {
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.h
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.h
+@@ -9,8 +9,10 @@
+ 
+ #include <memory>
+ 
++#include "base/callback_list.h"
+ #include "base/gtest_prod_util.h"
+ #include "base/memory/raw_ptr.h"
++#include "chrome/browser/ui/animation/browser_animation_types.h"
+ #include "chrome/browser/ui/views/frame/browser_frame_view.h"
+ #include "chrome/browser/web_applications/web_app_registrar.h"
+ #include "chrome/browser/web_applications/web_app_registrar_observer.h"
+@@ -118,6 +120,13 @@ class BrowserFrameViewMac : public Brows
+   // Emits the duration of the current fullscreen session, if any.
+   void EmitFullscreenSessionHistograms();
+ 
++  // Hides the traffic lights while the vertical tab strip beside the toolbar
++  // is collapsed or changes its width: the collapsed strip is narrower than
++  // the three buttons.
++  void UpdateCaptionButtonsVisibility();
++  void OnVerticalTabStripAnimation(const BrowserAnimationController* controller,
++                                   BrowserAnimationUpdate update);
++
+   // Used to keep track of the update of kShowFullscreenToolbar preference.
+   BooleanPrefMember show_fullscreen_toolbar_;
+   base::ScopedObservation<web_app::WebAppRegistrar,
+@@ -147,6 +156,13 @@ class BrowserFrameViewMac : public Brows
+   // Used to track the current toolbar style.
+   std::optional<remote_cocoa::mojom::ToolbarVisibilityStyle>
+       current_toolbar_style_;
++
++  // True while UpdateCaptionButtonsVisibility() keeps the traffic lights
++  // hidden.
++  bool caption_buttons_hidden_ = false;
++  bool vertical_tab_strip_resizing_ = false;
++  base::CallbackListSubscription vertical_tab_strip_collapse_subscription_;
++  base::CallbackListSubscription vertical_tab_strip_animation_subscription_;
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_FRAME_BROWSER_FRAME_VIEW_MAC_H_
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -10,6 +10,7 @@
+ #include "base/command_line.h"
+ #include "base/containers/fixed_flat_map.h"
+ #include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/i18n/rtl.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/numerics/safe_conversions.h"
+@@ -21,6 +22,7 @@
+ #include "chrome/browser/themes/theme_properties.h"
+ #include "chrome/browser/themes/theme_service.h"
+ #include "chrome/browser/themes/theme_service_factory.h"
++#include "chrome/browser/ui/animation/browser_animation_controller.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/cocoa/fullscreen/fullscreen_menubar_tracker.h"
+ #include "chrome/browser/ui/cocoa/fullscreen/fullscreen_toolbar_controller.h"
+@@ -31,7 +33,9 @@
+ #include "chrome/browser/ui/immersive/immersive_mode_controller.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/tabs/tab_style.h"
++#include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+ #include "chrome/browser/ui/view_ids.h"
++#include "chrome/browser/ui/views/animations/tab_strip_animations.h"
+ #include "chrome/browser/ui/views/bookmarks/bookmark_bar_view.h"
+ #include "chrome/browser/ui/views/frame/browser_native_widget.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -386,6 +390,68 @@ void BrowserFrameViewMac::SetCaptionButt
+     NSButton* button_view = [window standardWindowButton:button];
+     [button_view setAlphaValue:opacity];
+   }
++  UpdateCaptionButtonsVisibility();
++}
++
++void BrowserFrameViewMac::UpdateCaptionButtonsVisibility() {
++  BrowserView* const browser_view = GetBrowserView();
++  if (!vertical_tab_strip_collapse_subscription_) {
++    if (auto* const controller = tabs::VerticalTabStripStateController::From(
++            browser_view->browser())) {
++      vertical_tab_strip_collapse_subscription_ =
++          controller->RegisterOnCollapseChanged(
++              base::IgnoreArgs<tabs::VerticalTabStripCollapseState>(
++                  base::BindRepeating(
++                      &BrowserFrameViewMac::UpdateCaptionButtonsVisibility,
++                      base::Unretained(this))));
++    }
++  }
++  if (!vertical_tab_strip_animation_subscription_) {
++    if (auto* const controller =
++            BrowserAnimationController::From(browser_view->browser())) {
++      vertical_tab_strip_animation_subscription_ = controller->Subscribe(
++          TabStripAnimations::kVerticalTabStrip,
++          base::BindRepeating(&BrowserFrameViewMac::OnVerticalTabStripAnimation,
++                              base::Unretained(this)));
++    }
++  }
++
++  // The Helium fullscreen controls own the buttons in fullscreen.
++  if (browser_view->IsFullscreen()) {
++    return;
++  }
++  const bool hide = browser_view->IsToolbarBesideVerticalTabStrip() &&
++                    (browser_view->IsVerticalTabStripCollapsed() ||
++                     vertical_tab_strip_resizing_);
++  if (!hide && !caption_buttons_hidden_) {
++    return;
++  }
++  NSWindow* window = GetWidget()->GetNativeWindow().GetNativeNSWindow();
++  if (!window) {
++    return;
++  }
++  // A transparent button still takes clicks, a hidden one does not.
++  for (NSWindowButton button :
++       {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton}) {
++    [window standardWindowButton:button].hidden = hide;
++  }
++  caption_buttons_hidden_ = hide;
++}
++
++void BrowserFrameViewMac::OnVerticalTabStripAnimation(
++    const BrowserAnimationController* controller,
++    BrowserAnimationUpdate update) {
++  if (update == BrowserAnimationUpdate::kProgressed) {
++    return;
++  }
++  // The strip counts as expanded from the start of the expand motion to the
++  // end of the collapse motion.
++  const BrowserAnimationMotion motion =
++      controller->GetCurrentMotion(TabStripAnimations::kVerticalTabStrip);
++  vertical_tab_strip_resizing_ = update == BrowserAnimationUpdate::kStarted &&
++                                 (motion == TabStripAnimations::kExpand ||
++                                  motion == TabStripAnimations::kCollapse);
++  UpdateCaptionButtonsVisibility();
+ }
+ 
+ bool BrowserFrameViewMac::ShouldUseHeliumFullscreenWindowControls() const {
+@@ -628,6 +694,7 @@ void BrowserFrameViewMac::Layout(PassKey
+     LayoutWindowControlsOverlay();
+   }
+   LayoutSuperclass<BrowserFrameView>(this);
++  UpdateCaptionButtonsVisibility();
+ }
+ 
+ ///////////////////////////////////////////////////////////////////////////////
