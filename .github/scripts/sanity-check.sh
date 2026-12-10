@@ -25,6 +25,7 @@ fi
 he resources
 python3 "$_main_repo/utils/helium_version.py" \
     --tree "$_main_repo" --platform-tree "$_root_dir" --chromium-tree "$_src_dir"
+"$_root_dir/devutils/gidora_version.sh"
 he merge
 he push | tee setup.log
 
