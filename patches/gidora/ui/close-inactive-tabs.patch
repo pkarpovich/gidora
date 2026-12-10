@@ -1,0 +1,305 @@
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -330,6 +330,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::tabs::kGidoraToolbarBesideTabs] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::tabs::kGidoraCloseInactiveTabs] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kHeliumPersistentPins] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kShiftRightClickContextMenu] =
+--- a/chrome/browser/resources/settings/gidora_page/gidora_page.html
++++ b/chrome/browser/resources/settings/gidora_page/gidora_page.html
+@@ -10,6 +10,11 @@
+       label="Group tabs opened in the background"
+       sub-label="A link opened in a background tab forms a group with the page it came from. The group goes away when one tab is left in it.">
+   </settings-toggle-button>
++  <settings-toggle-button id="closeInactiveTabs" class="hr"
++      pref-key="gidora.tabs.close_inactive_tabs"
++      label="Close tabs not used for 12 hours"
++      sub-label="A tab you did not open for 12 hours is closed, also after a night with the lid shut. Pinned tabs and tabs that play sound stay. Closed tabs are in History.">
++  </settings-toggle-button>
+   <settings-toggle-button id="toolbarBesideTabs" class="hr"
+       pref-key="gidora.tabs.toolbar_beside_vertical_tabs"
+       label="Toolbar beside the vertical tab strip"
+--- a/chrome/browser/ui/browser_window/internal/browser_window_features.cc
++++ b/chrome/browser/ui/browser_window/internal/browser_window_features.cc
+@@ -93,6 +93,7 @@
+ #include "chrome/browser/ui/side_panel/side_panel_registry.h"
+ #include "chrome/browser/ui/signin/signin_view_controller.h"
+ #include "chrome/browser/ui/sync/browser_synced_window_delegate.h"
++#include "chrome/browser/ui/tabs/inactive_tab_closer.h"
+ #include "chrome/browser/ui/tabs/organizer/organizer_panel_controller.h"
+ #include "chrome/browser/ui/tabs/organizer/organizer_panel_utils.h"
+ #include "chrome/browser/ui/tabs/saved_tab_groups/most_recent_shared_tab_update_store.h"
+@@ -587,6 +588,8 @@ void BrowserWindowFeatures::Init(Browser
+       }
+     }
+ 
++    inactive_tab_closer_ = std::make_unique<InactiveTabCloser>(browser);
++
+     initial_web_ui_manager_ = std::make_unique<InitialWebUIManager>(browser);
+ 
+     if (search::IsInstantExtendedAPIEnabled()) {
+@@ -1270,6 +1273,7 @@ void BrowserWindowFeatures::TearDownPreB
+   glic_iph_controller_.reset();
+   glic_split_button_controller_.reset();
+   initial_web_ui_manager_.reset();
++  inactive_tab_closer_.reset();
+   ai_overlay_dialog_controller_.reset();
+ 
+   // Owned-by-all members.
+--- a/chrome/browser/ui/browser_window/public/browser_window_features.h
++++ b/chrome/browser/ui/browser_window/public/browser_window_features.h
+@@ -84,6 +84,7 @@ class HeliumLayoutStateController;
+ class HistoryClustersSidePanelCoordinator;
+ class HistorySidePanelCoordinator;
+ class ImmersiveModeController;
++class InactiveTabCloser;
+ class IncognitoClearBrowsingDataDialogCoordinator;
+ class InitialWebUIManager;
+ class InitialWebUIWindowMetricsManager;
+@@ -398,6 +399,7 @@ class BrowserWindowFeatures {
+   std::unique_ptr<HistorySidePanelCoordinator> history_side_panel_coordinator_;
+   std::unique_ptr<IncognitoClearBrowsingDataDialogCoordinator>
+       incognito_clear_browsing_data_dialog_coordinator_;
++  std::unique_ptr<InactiveTabCloser> inactive_tab_closer_;
+   std::unique_ptr<InitialWebUIManager> initial_web_ui_manager_;
+   std::unique_ptr<InitialWebUIWindowMetricsManager>
+       initial_webui_window_metrics_manager_;
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -448,6 +448,7 @@ if (!is_android) {
+       "helium_pins_util.h",
+       "horizontal_tab_strip_metrics.h",
+       "hover_tab_selector.h",
++      "inactive_tab_closer.h",
+       "new_tab_grouping_user_data.h",
+       "pinned_tab_codec.h",
+       "pinned_tab_service.h",
+@@ -527,6 +528,7 @@ if (!is_android) {
+       "helium_pins_util.cc",
+       "horizontal_tab_strip_metrics.cc",
+       "hover_tab_selector.cc",
++      "inactive_tab_closer.cc",
+       "other_device_tabs_sub_menu_model.cc",
+       "pinned_tab_codec.cc",
+       "pinned_tab_service.cc",
+--- /dev/null
++++ b/chrome/browser/ui/tabs/inactive_tab_closer.cc
+@@ -0,0 +1,144 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/tabs/inactive_tab_closer.h"
++
++#include <algorithm>
++#include <memory>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/memory/weak_ptr.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/supports_user_data.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sessions/session_service.h"
++#include "chrome/browser/sessions/session_service_factory.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/recently_audible_helper.h"
++#include "chrome/browser/ui/tabs/tab_enums.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/tabs/tab_strip_prefs.h"
++#include "components/prefs/pref_service.h"
++#include "components/sessions/content/session_tab_helper.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/web_contents.h"
++
++namespace {
++
++constexpr base::TimeDelta kThreshold = base::Hours(12);
++constexpr base::TimeDelta kMaxCheckInterval = base::Minutes(1);
++
++// Replaces the threshold with a number of seconds, for tests.
++constexpr char kThresholdSwitch[] = "close-inactive-tabs-after-seconds";
++
++const void* const kLeftAtKey = &kLeftAtKey;
++
++struct LeftAt : public base::SupportsUserData::Data {
++  explicit LeftAt(base::Time time) : time(time) {}
++
++  const base::Time time;
++};
++
++base::TimeDelta GetThreshold() {
++  int seconds = 0;
++  if (base::StringToInt(
++          base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++              kThresholdSwitch),
++          &seconds) &&
++      seconds > 0) {
++    return base::Seconds(seconds);
++  }
++  return kThreshold;
++}
++
++void SetLeftAt(content::WebContents* contents, base::Time time) {
++  contents->SetUserData(kLeftAtKey, std::make_unique<LeftAt>(time));
++}
++
++// The last moment the user had a tab on screen, for a tab that is not there
++// now.
++base::Time GetLastSeen(content::WebContents* contents) {
++  const auto* const left_at =
++      static_cast<LeftAt*>(contents->GetUserData(kLeftAtKey));
++  return std::max(contents->GetLastActiveTime(),
++                  left_at ? left_at->time : base::Time());
++}
++
++}  // namespace
++
++InactiveTabCloser::InactiveTabCloser(BrowserWindowInterface* browser)
++    : browser_(browser), threshold_(GetThreshold()) {
++  browser_->GetTabStripModel()->AddObserver(this);
++  timer_.Start(FROM_HERE, std::min(threshold_ / 4, kMaxCheckInterval), this,
++               &InactiveTabCloser::CloseInactiveTabs);
++}
++
++InactiveTabCloser::~InactiveTabCloser() = default;
++
++void InactiveTabCloser::OnTabStripModelChanged(
++    TabStripModel* tab_strip_model,
++    const TabStripModelChange& change,
++    const TabStripSelectionChange& selection) {
++  if (!selection.active_tab_changed() || !selection.old_contents ||
++      !IsEnabled()) {
++    return;
++  }
++  // The old tab is not in the strip when the user closed it or moved it to
++  // another window.
++  if (tab_strip_model->GetIndexOfWebContents(selection.old_contents) ==
++      TabStripModel::kNoTab) {
++    return;
++  }
++  const base::Time now = base::Time::Now();
++  SetLeftAt(selection.old_contents, now);
++  if (SessionService* const service =
++          SessionServiceFactory::GetForProfileIfExisting(
++              browser_->GetProfile())) {
++    service->SetLastActiveTime(
++        browser_->GetSessionID(),
++        sessions::SessionTabHelper::IdForTab(selection.old_contents), now);
++  }
++}
++
++bool InactiveTabCloser::IsEnabled() const {
++  return browser_->GetProfile()->GetPrefs()->GetBoolean(
++      tabs::kGidoraCloseInactiveTabs);
++}
++
++void InactiveTabCloser::CloseInactiveTabs() {
++  if (!IsEnabled()) {
++    return;
++  }
++  TabStripModel* const model = browser_->GetTabStripModel();
++  const base::Time now = base::Time::Now();
++  std::vector<base::WeakPtr<tabs::TabInterface>> inactive;
++  for (int index = 0; index < model->count(); ++index) {
++    tabs::TabInterface* const tab = model->GetTabAtIndex(index);
++    content::WebContents* const contents = tab->GetContents();
++    if (tab->IsActivated() || tab->IsVisible()) {
++      // The other pane of a split view is on screen and is not the active tab,
++      // so no change of the active tab tells when the user leaves it.
++      SetLeftAt(contents, now);
++      continue;
++    }
++    if (tab->IsPinned()) {
++      continue;
++    }
++    const RecentlyAudibleHelper* const audible =
++        RecentlyAudibleHelper::From(tab);
++    if (audible && audible->WasRecentlyAudible()) {
++      continue;
++    }
++    if (now - GetLastSeen(contents) >= threshold_) {
++      inactive.push_back(tab->GetWeakPtr());
++    }
++  }
++  for (const base::WeakPtr<tabs::TabInterface>& tab : inactive) {
++    if (tab) {
++      model->CloseWebContents(tab->GetContents(),
++                              TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
++    }
++  }
++}
+--- /dev/null
++++ b/chrome/browser/ui/tabs/inactive_tab_closer.h
+@@ -0,0 +1,43 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_TABS_INACTIVE_TAB_CLOSER_H_
++#define CHROME_BROWSER_UI_TABS_INACTIVE_TAB_CLOSER_H_
++
++#include "base/memory/raw_ptr.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++
++class BrowserWindowInterface;
++
++// Closes the tabs of a window that the user did not look at for 12 hours, when
++// kGidoraCloseInactiveTabs is on. The time counts from the moment the user
++// left the tab. WebContents::GetLastActiveTime() is the moment the tab was
++// shown, so this class records the moment it was left, and writes it to the
++// session for the next start. The tab on screen, a pinned tab and a tab that
++// plays audio stay.
++class InactiveTabCloser : public TabStripModelObserver {
++ public:
++  explicit InactiveTabCloser(BrowserWindowInterface* browser);
++  InactiveTabCloser(const InactiveTabCloser&) = delete;
++  InactiveTabCloser& operator=(const InactiveTabCloser&) = delete;
++  ~InactiveTabCloser() override;
++
++  // TabStripModelObserver:
++  void OnTabStripModelChanged(
++      TabStripModel* tab_strip_model,
++      const TabStripModelChange& change,
++      const TabStripSelectionChange& selection) override;
++
++ private:
++  bool IsEnabled() const;
++  void CloseInactiveTabs();
++
++  const raw_ptr<BrowserWindowInterface> browser_;
++  const base::TimeDelta threshold_;
++  base::RepeatingTimer timer_;
++};
++
++#endif  // CHROME_BROWSER_UI_TABS_INACTIVE_TAB_CLOSER_H_
+--- a/chrome/browser/ui/tabs/tab_strip_prefs.cc
++++ b/chrome/browser/ui/tabs/tab_strip_prefs.cc
+@@ -43,6 +43,7 @@ void RegisterProfilePrefs(user_prefs::Pr
+   registry->RegisterBooleanPref(prefs::kHeliumZenModeTopChromePinned, false);
+   registry->RegisterBooleanPref(kGidoraGroupBackgroundLinks, false);
+   registry->RegisterBooleanPref(kGidoraToolbarBesideTabs, false);
++  registry->RegisterBooleanPref(kGidoraCloseInactiveTabs, false);
+ }
+ 
+ void MigrateHoverCardMemoryPref(PrefService* local_prefs) {
+--- a/chrome/browser/ui/tabs/tab_strip_prefs.h
++++ b/chrome/browser/ui/tabs/tab_strip_prefs.h
+@@ -31,6 +31,11 @@ inline constexpr char kGidoraGroupBackgr
+ inline constexpr char kGidoraToolbarBesideTabs[] =
+     "gidora.tabs.toolbar_beside_vertical_tabs";
+ 
++// A boolean pref set to true if a tab the user did not look at for 12 hours is
++// closed.
++inline constexpr char kGidoraCloseInactiveTabs[] =
++    "gidora.tabs.close_inactive_tabs";
++
+ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
+ 
+ // Ensures the hover card memory usage preference stays disabled if

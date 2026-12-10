@@ -49,16 +49,18 @@ class Fixture:
 
 
 class Browser:
-    def __init__(self, url, enabled=True, extra=()):
+    def __init__(self, url, enabled=True, extra=(), prefs=None):
         self.url = url
         self.enabled = enabled
         self.extra = list(extra)
+        self.prefs = prefs or {}
 
     def __enter__(self):
         self.profile = Path(tempfile.mkdtemp(prefix='gidora-e2e-'))
         (self.profile / 'Default').mkdir()
         preferences = {'helium': {'completed_onboarding': True,
-                                  'services': {'schema_version': 1, 'user_consented': False}}}
+                                  'services': {'schema_version': 1, 'user_consented': False}},
+                       **self.prefs}
         (self.profile / 'Default' / 'Preferences').write_text(json.dumps(preferences))
         if self.enabled:
             local_state = {'gidora': {'control_socket': {'enabled': True}}}
@@ -397,6 +399,24 @@ def incognito_cases(fixture):
               result.returncode == 1 and 'no browser window' in error(result), error(result))
 
 
+def inactive_tab_cases(fixture):
+    threshold = 4
+    switch = f'--close-inactive-tabs-after-seconds={threshold}'
+    enabled = {'gidora': {'tabs': {'close_inactive_tabs': True}}}
+    with Browser(fixture.url, extra=[switch], prefs=enabled) as browser:
+        browser.ctl('tab', 'new', fixture.url)
+        browser.ctl('tab', 'new', fixture.url)
+        check('two background tabs are open before the threshold', len(tabs(browser)) == 3, tabs(browser))
+        time.sleep(threshold * 2)
+        left = tabs(browser)
+        check('background tabs are closed after the threshold and the active tab stays',
+              len(left) == 1 and left[0]['active'], left)
+    with Browser(fixture.url, extra=[switch]) as browser:
+        browser.ctl('tab', 'new', fixture.url)
+        time.sleep(threshold * 2)
+        check('background tabs stay when the pref is off', len(tabs(browser)) == 2, tabs(browser))
+
+
 def main():
     for path in (BROWSER, CTL):
         if not path.exists():
@@ -412,6 +432,7 @@ def main():
             check('one tab is left and it is active',
                   len(tabs(browser)) == 1 and tabs(browser)[0]['active'], tabs(browser))
         internal_page_cases()
+        inactive_tab_cases(fixture)
     if failures:
         print(f'\n{len(failures)} failed: ' + '; '.join(failures))
         sys.exit(1)
