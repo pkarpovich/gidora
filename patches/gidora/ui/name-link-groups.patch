@@ -1,0 +1,141 @@
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -28,6 +28,7 @@
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
++#include "base/i18n/case_conversion.h"
+ #include "base/location.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+@@ -38,6 +39,7 @@
+ #include "base/notimplemented.h"
+ #include "base/notreached.h"
+ #include "base/observer_list.h"
++#include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+@@ -50,6 +52,7 @@
+ #include "chrome/browser/contextual_tasks/contextual_tasks_panel_controller.h"
+ #include "chrome/browser/contextual_tasks/contextual_tasks_utils.h"
+ #include "chrome/browser/extensions/tab_helper.h"
++#include "chrome/browser/gidora/language_model/language_model.h"
+ #include "chrome/browser/glic/public/glic_enabling.h"
+ #include "chrome/browser/lifetime/browser_shutdown.h"
+ #include "chrome/browser/performance_manager/policies/discard_eligibility_policy.h"
+@@ -260,6 +263,40 @@ base::WeakPtr<performance_manager::PageN
+   return page_node;
+ }
+ 
++constexpr char kAutoGroupNameInstructions[] =
++    R"(You shorten the title of a web page to a name for a group of browser tabs. Answer with only the name: one to three words that are in the title, in the same language and script as the title. Never translate. Drop the name of the website and words like Search, unless nothing else is left.
++
++Title: rust async - Google Search
++Name: rust async
++
++Title: Hacker News
++Name: Hacker News
++
++Title: Amazon.com : desk lamp led
++Name: desk lamp led
++
++Title: Pull requests · torvalds/linux
++Name: linux
++
++Title: купить велосипед - Яндекс
++Name: купить велосипед
++
++Title: weather berlin - DuckDuckGo
++Name: weather berlin)";
++
++// The model sometimes translates the title or answers with words of its
++// examples, so a name counts only when the title has every word of it.
++bool IsMadeOfTitleWords(std::u16string_view name, std::u16string_view title) {
++  const std::u16string lower_name = base::i18n::ToLower(name);
++  const std::u16string lower_title = base::i18n::ToLower(title);
++  const std::vector<std::u16string_view> words = base::SplitStringPiece(
++      lower_name, u" ", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++  return !words.empty() &&
++         std::ranges::all_of(words, [&](std::u16string_view word) {
++           return lower_title.find(word) != std::u16string::npos;
++         });
++}
++
+ }  // namespace
+ 
+ TabGroupModelFactory::TabGroupModelFactory() {
+@@ -5554,15 +5591,22 @@ tab_groups::TabGroupId TabStripModel::St
+   const tab_groups::TabGroupId group = tab_groups::TabGroupId::GenerateNew();
+   AddToNewGroupImpl({index}, group, /*is_ephemeral=*/false);
+ 
+-  std::string_view site = opener->GetLastCommittedURL().host();
+-  site = base::RemovePrefix(site, "www.").value_or(site);
++  std::string_view host = opener->GetLastCommittedURL().host();
++  host = base::RemovePrefix(host, "www.").value_or(host);
++  const std::u16string site = base::UTF8ToUTF16(host);
+   ChangeTabGroupVisuals(
+       group,
+       tab_groups::TabGroupVisualData(
+-          base::UTF8ToUTF16(site),
+-          group_model_->GetTabGroup(group)->visual_data()->color()),
++          site, group_model_->GetTabGroup(group)->visual_data()->color()),
+       /*is_customized=*/false);
+ 
++  const std::u16string page_title = opener->GetTitle();
++  gidora::AskLanguageModel(
++      kAutoGroupNameInstructions,
++      "Title: " + base::UTF16ToUTF8(page_title) + "\nName:",
++      base::BindOnce(&TabStripModel::NameAutoGroup, weak_factory_.GetWeakPtr(),
++                     group, site, page_title));
++
+   delegate_->GroupAdded(group);
+   for (TabStripModelObserver& observer : observers_) {
+     observer.OnTabGroupAdded(group);
+@@ -5570,6 +5614,30 @@ tab_groups::TabGroupId TabStripModel::St
+   return group;
+ }
+ 
++void TabStripModel::NameAutoGroup(const tab_groups::TabGroupId& group,
++                                  const std::u16string& site,
++                                  const std::u16string& page_title,
++                                  std::optional<std::string> name) {
++  if (!name || !group_model_ || !group_model_->ContainsTabGroup(group)) {
++    return;
++  }
++  const tab_groups::TabGroupVisualData* const visuals =
++      group_model_->GetTabGroup(group)->visual_data();
++  // The user can rename the group before the answer comes.
++  if (visuals->title() != site) {
++    return;
++  }
++  const std::u16string title(
++      base::TrimWhitespace(base::UTF8ToUTF16(*name), base::TRIM_ALL));
++  if (!IsMadeOfTitleWords(title, page_title)) {
++    return;
++  }
++  ChangeTabGroupVisuals(group,
++                        tab_groups::TabGroupVisualData(title, visuals->color(),
++                                                       visuals->is_collapsed()),
++                        /*is_customized=*/false);
++}
++
+ void TabStripModel::DissolveAutoGroup(const tab_groups::TabGroupId& group) {
+   if (closing_all_ || !group_model_ || !auto_groups_.contains(group) ||
+       !group_model_->ContainsTabGroup(group)) {
+--- a/chrome/browser/ui/tabs/tab_strip_model.h
++++ b/chrome/browser/ui/tabs/tab_strip_model.h
+@@ -1335,6 +1335,13 @@ class TabStripModel {
+   tab_groups::TabGroupId StartAutoGroup(int index,
+                                         content::WebContents* opener);
+ 
++  // Replaces the site in the title of an automatic group with `name`, the
++  // answer of the on-device language model for `page_title`.
++  void NameAutoGroup(const tab_groups::TabGroupId& group,
++                     const std::u16string& site,
++                     const std::u16string& page_title,
++                     std::optional<std::string> name);
++
+   // Ungroups the last tab of an automatic group.
+   void DissolveAutoGroup(const tab_groups::TabGroupId& group);
+ 
