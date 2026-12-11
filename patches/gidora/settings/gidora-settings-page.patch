@@ -1,13 +1,13 @@
 --- a/chrome/browser/resources/settings/BUILD.gn
 +++ b/chrome/browser/resources/settings/BUILD.gn
-@@ -56,6 +56,7 @@ build_webui("build") {
-     "controls/settings_checkbox.ts",
-     "controls/settings_radio_group.ts",
-     "controls/settings_toggle_button.ts",
+@@ -52,6 +52,7 @@ build_webui("build") {
+   # -----------------web_component_files start ---------------------------------
+   web_component_files = [
+     "appearance_page/appearance_behavior_page.ts",
 +    "gidora_page/gidora_page.ts",
-     "privacy_page/cookies_page.ts",
      "privacy_page/noise_page.ts",
-     "privacy_page/personalization_options.ts",
+     "privacy_page/privacy_page_index.ts",
+     "privacy_page/services_page.ts",
 --- /dev/null
 +++ b/chrome/browser/resources/settings/gidora_page/gidora_page.html
 @@ -0,0 +1,8 @@
@@ -52,7 +52,7 @@
 +customElements.define(SettingsGidoraPageElement.is, SettingsGidoraPageElement);
 --- a/chrome/browser/resources/settings/route.ts
 +++ b/chrome/browser/resources/settings/route.ts
-@@ -238,6 +238,8 @@ function createRoutes(): SettingsRoutes
+@@ -275,6 +275,8 @@ function createRoutes(): SettingsRoutes
          '/onStartup', 'onStartup', loadTimeData.getString('onStartup'));
    }
  
@@ -63,17 +63,27 @@
  
 --- a/chrome/browser/resources/settings/router.ts
 +++ b/chrome/browser/resources/settings/router.ts
-@@ -38,6 +38,7 @@ export interface SettingsRoutes {
-   GEMINI: Route;
+@@ -39,6 +39,7 @@ export interface SettingsRoutes {
    GEMINI_LOGIN: Route;
    GEMINI_ENTERPRISE: Route;
+   GENERAL: Route;
 +  GIDORA: Route;
    GLIC_SECTION: Route;
    HELIUM_SERVICES: Route;
-   HISTORY_SEARCH: Route;
---- a/chrome/browser/resources/settings/settings_main/settings_main.html
-+++ b/chrome/browser/resources/settings/settings_main/settings_main.html
-@@ -90,6 +90,12 @@ ${this.showResetProfileBanner_ ? html`
+   IDENTITY_DOCS: Route;
+--- a/chrome/browser/resources/settings/settings_main/settings_main.ts
++++ b/chrome/browser/resources/settings/settings_main/settings_main.ts
+@@ -13,6 +13,7 @@ import '../about_page/about_page.js';
+ import '../ai_page/ai_page_index.js';
+ import '../appearance_page/appearance_page_index.js';
+ import '../autofill_page/autofill_page_index.js';
++import '../gidora_page/gidora_page.js';
+ import '../on_startup_page/on_startup_page.js';
+ import '../people_page/people_page_index.js';
+ import '../performance_page/performance_page_index.js';
+--- a/chrome/browser/resources/settings/settings_main/settings_main.html.ts
++++ b/chrome/browser/resources/settings/settings_main/settings_main.html.ts
+@@ -117,6 +117,12 @@ ${this.showResetProfileBanner_ ? html`
      </div>
    ` : ''}
  
@@ -86,27 +96,17 @@
    ${this.showPage_(this.pageVisibility_?.languages) ? html`
      <div slot="view" id="languages">
        ${this.renderPlugin_(this.routes_.LANGUAGES) ? html`
---- a/chrome/browser/resources/settings/settings_main/settings_main.ts
-+++ b/chrome/browser/resources/settings/settings_main/settings_main.ts
-@@ -13,6 +13,7 @@ import '../about_page/about_page.js';
- import '../ai_page/ai_page_index.js';
- import '../appearance_page/appearance_page_index.js';
- import '../autofill_page/autofill_page_index.js';
-+import '../gidora_page/gidora_page.js';
- import '../on_startup_page/on_startup_page.js';
- import '../people_page/people_page_index.js';
- import '../performance_page/performance_page_index.js';
---- a/chrome/browser/resources/settings/settings_menu/settings_menu.html
-+++ b/chrome/browser/resources/settings/settings_menu/settings_menu.html
-@@ -57,6 +57,11 @@
-           <span class="menu-label">$i18n{onStartup}</span>
-           <cr-ripple></cr-ripple>
-         </a>
-+        <a role="menuitem" id="gidora" href="/gidora" class="cr-nav-menu-item">
-+          <cr-icon icon="settings20:flash-on-filled"></cr-icon>
-+          <span class="menu-label">Gidora</span>
-+          <cr-ripple></cr-ripple>
-+        </a>
-         <div class="menu-separator"></div>
-         <a role="menuitem" id="languages" href="/languages"
-             class="cr-nav-menu-item"
+--- a/chrome/browser/resources/settings/settings_menu/settings_menu.html.ts
++++ b/chrome/browser/resources/settings/settings_menu/settings_menu.html.ts
+@@ -80,6 +80,11 @@ export function getHtml(this: SettingsMe
+       </a>
+       <div class="menu-separator"></div>
+     ` : ''}
++    <a role="menuitem" id="gidora" href="/gidora" class="cr-nav-menu-item">
++      <cr-icon icon="settings20:flash-on-filled"></cr-icon>
++      <span class="menu-label">Gidora</span>
++      <cr-ripple></cr-ripple>
++    </a>
+     <a role="menuitem" id="languages" href="/languages" class="cr-nav-menu-item"
+         ?hidden="${this.shouldHideMenuItem_(this.pageVisibility_?.languages)}">
+       <cr-icon icon="settings:translate"></cr-icon>

@@ -1,6 +1,6 @@
 --- a/chrome/BUILD.gn
 +++ b/chrome/BUILD.gn
-@@ -1188,6 +1188,12 @@ if (is_win) {
+@@ -1159,6 +1159,12 @@ if (is_win) {
      }
    }
  
@@ -13,7 +13,7 @@
    # Add the SwiftShader .dylibs in the MODULE_DIR of Chromium.app
    if (enable_swiftshader) {
      bundle_data("swiftshader_binaries") {
-@@ -1418,6 +1424,7 @@ if (is_win) {
+@@ -1390,6 +1396,7 @@ if (is_win) {
        ":aperitif_library",
        ":chrome_framework_helpers",
        ":chrome_framework_resources",
@@ -23,7 +23,7 @@
        "//chrome/browser/web_applications/isolated_web_apps/key_distribution/preload:component_bundle",
 --- a/chrome/browser/BUILD.gn
 +++ b/chrome/browser/BUILD.gn
-@@ -1053,6 +1053,8 @@ source_set("core") {
+@@ -1056,6 +1056,8 @@ source_set("core") {
      "gidora/control/page_session.h",
      "gidora/control/tab_commands.cc",
      "gidora/control/tab_commands.h",
@@ -241,7 +241,7 @@
 +#endif  // CHROME_BROWSER_GIDORA_LANGUAGE_MODEL_LANGUAGE_MODEL_H_
 --- a/chrome/installer/mac/signing/parts.py
 +++ b/chrome/installer/mac/signing/parts.py
-@@ -175,6 +175,7 @@ def get_parts(config):
+@@ -192,6 +192,7 @@ def get_parts(config):
  
      dylibs = [
          'libaperitif.dylib',

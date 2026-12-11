@@ -24,7 +24,7 @@
  #include "chrome/browser/glic/public/glic_enabling.h"
  #include "chrome/browser/lifetime/browser_shutdown.h"
  #include "chrome/browser/performance_manager/policies/discard_eligibility_policy.h"
-@@ -260,6 +263,40 @@ base::WeakPtr<performance_manager::PageN
+@@ -351,6 +354,40 @@ base::WeakPtr<performance_manager::PageN
    return page_node;
  }
  
@@ -65,7 +65,7 @@
  }  // namespace
  
  TabGroupModelFactory::TabGroupModelFactory() {
-@@ -5554,15 +5591,22 @@ tab_groups::TabGroupId TabStripModel::St
+@@ -5876,15 +5913,22 @@ tab_groups::TabGroupId TabStripModel::St
    const tab_groups::TabGroupId group = tab_groups::TabGroupId::GenerateNew();
    AddToNewGroupImpl({index}, group, /*is_ephemeral=*/false);
  
@@ -92,7 +92,7 @@
    delegate_->GroupAdded(group);
    for (TabStripModelObserver& observer : observers_) {
      observer.OnTabGroupAdded(group);
-@@ -5570,6 +5614,30 @@ tab_groups::TabGroupId TabStripModel::St
+@@ -5892,6 +5936,30 @@ tab_groups::TabGroupId TabStripModel::St
    return group;
  }
  
@@ -125,7 +125,7 @@
        !group_model_->ContainsTabGroup(group)) {
 --- a/chrome/browser/ui/tabs/tab_strip_model.h
 +++ b/chrome/browser/ui/tabs/tab_strip_model.h
-@@ -1335,6 +1335,13 @@ class TabStripModel {
+@@ -1409,6 +1409,13 @@ class TabStripModel {
    tab_groups::TabGroupId StartAutoGroup(int index,
                                          content::WebContents* opener);
  

@@ -60,7 +60,7 @@
  #include "chrome/browser/ui/tabs/tab_strip_user_gesture_details.h"
  #include "chrome/browser/ui/tabs/tab_utils.h"
  #include "chrome/browser/ui/tabs/vertical_tab_strip_metrics.h"
-@@ -1827,6 +1833,10 @@ void TabStripModel::AddTab(std::unique_p
+@@ -1926,6 +1932,10 @@ void TabStripModel::AddTab(std::unique_p
    // closed we'll jump back to the parent tab.
    bool inherit_opener = (add_types & ADD_INHERIT_OPENER) == ADD_INHERIT_OPENER;
  
@@ -71,7 +71,7 @@
    if (ui::PageTransitionTypeIncludingQualifiersIs(transition,
                                                    ui::PAGE_TRANSITION_LINK) &&
        (add_types & ADD_FORCE_INDEX) == 0) {
-@@ -1843,6 +1853,24 @@ void TabStripModel::AddTab(std::unique_p
+@@ -1942,6 +1952,24 @@ void TabStripModel::AddTab(std::unique_p
      if (!group.has_value()) {
        group = GetTabGroupForTab(active_index());
      }
@@ -96,7 +96,7 @@
    } else {
      // For all other types, respect what was passed to us, normalizing -1s and
      // values that are too large.
-@@ -1913,6 +1941,13 @@ void TabStripModel::AddTab(std::unique_p
+@@ -2012,6 +2040,13 @@ void TabStripModel::AddTab(std::unique_p
    // Reset the index, just in case insert ended up moving it on us.
    index = GetIndexOfTab(tab_ptr);
  
@@ -110,7 +110,7 @@
    // In the "quick look-up" case detailed above, we want to reset the opener
    // relationship on any active tab change, even to another tab in the same tree
    // of openers. A jump would be too confusing at that point.
-@@ -2523,6 +2558,10 @@ void TabStripModel::ChangeTabGroupVisual
+@@ -2706,6 +2741,10 @@ void TabStripModel::ChangeTabGroupVisual
    visuals.new_visuals = &visual_data;
  
    tab_group->SetVisualData(visual_data, is_customized);
@@ -121,7 +121,7 @@
    NotifyTabGroupVisualsChanged(group_id, visuals);
  }
  
-@@ -5509,6 +5548,39 @@ void TabStripModel::MoveTabsToIndexImpl(
+@@ -5831,6 +5870,39 @@ void TabStripModel::MoveTabsToIndexImpl(
                       destination_index, group, pin, kRetainCollectionTypes));
  }
  
@@ -161,7 +161,7 @@
  void TabStripModel::TabGroupStateChanged(
      int index,
      tabs::TabInterface* tab,
-@@ -5546,6 +5618,18 @@ void TabStripModel::TabGroupStateChanged
+@@ -5865,6 +5937,18 @@ void TabStripModel::TabGroupStateChanged
        contents_data_->CloseDetachedTabGroup(initial_group.value());
        selection_model_.InvalidateListSelectionModel(
            base::PassKey<TabStripModel>());
@@ -190,8 +190,8 @@
 +#include "base/containers/flat_set.h"
  #include "base/containers/span.h"
  #include "base/feature_list.h"
- #include "base/functional/function_ref.h"
-@@ -1328,6 +1330,14 @@ class TabStripModel {
+ #include "base/functional/callback_helpers.h"
+@@ -1402,6 +1404,14 @@ class TabStripModel {
                             int destination_index,
                             const std::optional<tab_groups::TabGroupId> group);
  
@@ -206,7 +206,7 @@
    // Sends group notifications for a tab at `index` based on its initial_group
    // and `final_group` and updates the `group_model_`.
    void TabGroupStateChanged(
-@@ -1501,6 +1511,14 @@ class TabStripModel {
+@@ -1572,6 +1582,14 @@ class TabStripModel {
    // The model for tab groups hosted within this TabStripModel.
    std::unique_ptr<TabGroupModel> group_model_;
  

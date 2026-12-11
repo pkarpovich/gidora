@@ -49,7 +49,7 @@
  // Ensures the hover card memory usage preference stays disabled if
 --- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
 +++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
-@@ -53,6 +53,7 @@
+@@ -54,6 +54,7 @@
  #include "chrome/browser/ui/views/tabs/organizer/organizer_tray_view.h"
  #include "ui/base/ui_base_features.h"
  #include "ui/compositor/layer.h"
@@ -57,7 +57,7 @@
  #include "ui/gfx/geometry/insets.h"
  #include "ui/gfx/geometry/outsets.h"
  #include "ui/gfx/geometry/rect.h"
-@@ -883,7 +884,10 @@ int BrowserViewTabbedLayoutImpl::GetColl
+@@ -887,7 +888,10 @@ int BrowserViewTabbedLayoutImpl::GetColl
    const auto& params = layout_data_->revised_params;
  
    if (delegate().IsToolbarVisible()) {
@@ -69,7 +69,7 @@
    }
  
    const auto& exclusion_area = delegate().IsVerticalTabStripRightAligned()
-@@ -894,6 +898,13 @@ int BrowserViewTabbedLayoutImpl::GetColl
+@@ -898,6 +902,13 @@ int BrowserViewTabbedLayoutImpl::GetColl
               : base::ClampCeil(exclusion_area.ContentWithPadding().height());
  }
  
@@ -298,7 +298,7 @@
      *titlebar_height = 0;
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -182,6 +182,8 @@
+@@ -184,6 +184,8 @@
  #include "chrome/browser/ui/views/frame/multi_contents_view.h"
  #include "chrome/browser/ui/views/frame/multi_contents_view_delegate.h"
  #include "chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.h"
@@ -307,7 +307,7 @@
  #include "chrome/browser/ui/views/frame/safe_invoke/safe_invoke.h"
  #include "chrome/browser/ui/views/frame/scrim_view.h"
  #include "chrome/browser/ui/views/frame/shadow_overlay_view.h"
-@@ -1635,6 +1637,60 @@ bool BrowserView::IsVerticalTabStripRigh
+@@ -1651,6 +1653,60 @@ bool BrowserView::IsVerticalTabStripRigh
    return controller && controller->IsTabStripRightAligned();
  }
  
@@ -368,16 +368,16 @@
  bool BrowserView::ShouldDrawWebAppFrameToolbar() const {
    return !IsUnframedModeEnabled() &&
           GetFrameView()->ShouldShowWebAppFrameToolbar();
-@@ -2850,6 +2906,8 @@ void BrowserView::OnActiveTabChanged(con
+@@ -2882,6 +2938,8 @@ void BrowserView::OnActiveTabChanged(con
    UpdateTitleBar();
  
-   CHECK_DEREF(TranslateBubbleController::From(browser_.get())).CloseBubble();
+   CHECK_DEREF(TranslateController::From(browser_.get())).CloseBubble();
 +
 +  UpdatePageToolbarColor();
  }
  
  void BrowserView::OnTabDetached(content::WebContents* contents,
-@@ -3749,6 +3807,14 @@ void BrowserView::OnWidgetWindowModalVis
+@@ -3791,6 +3849,14 @@ void BrowserView::OnWidgetWindowModalVis
  #endif
  }
  
@@ -392,7 +392,7 @@
  void BrowserView::TitleWasSet(content::NavigationEntry* entry) {
    UpdateAccessibleNameForRootView();
  }
-@@ -3760,6 +3826,8 @@ void BrowserView::DidFinishNavigation(
+@@ -3802,6 +3868,8 @@ void BrowserView::DidFinishNavigation(
      return;
    }
  
@@ -411,7 +411,7 @@
  #include "ui/base/accelerators/accelerator.h"
  #include "ui/base/identifier/typed_identifier.h"
  #include "ui/base/metadata/metadata_header_macros.h"
-@@ -96,6 +97,7 @@ class InfoBarContainerView;
+@@ -97,6 +98,7 @@ class InfoBarContainerView;
  class LocationBarView;
  class MultiContentsView;
  class OrganizerTrayView;
@@ -419,7 +419,7 @@
  class ScrimView;
  class SidePanel;
  class SidePanelAnimationContentView;
-@@ -364,6 +366,15 @@ class BrowserView : public BrowserWindow
+@@ -371,6 +373,15 @@ class BrowserView : public BrowserWindow
    // Returns whether vertical tabs are aligned to the right edge.
    bool IsVerticalTabStripRightAligned() const;
  
@@ -435,7 +435,7 @@
    // Returns whether the webapp frame toolbar should be drawn.
    bool ShouldDrawWebAppFrameToolbar() const;
  
-@@ -751,6 +762,15 @@ class BrowserView : public BrowserWindow
+@@ -759,6 +770,15 @@ class BrowserView : public BrowserWindow
  
    // content::WebContentsObserver:
    void TitleWasSet(content::NavigationEntry* entry) override;
@@ -718,15 +718,15 @@
    // used to optimize fully opaque and fully transparent surfaces.
 --- a/chrome/browser/ui/views/frame/browser_widget.cc
 +++ b/chrome/browser/ui/views/frame/browser_widget.cc
-@@ -10,6 +10,7 @@
- #include "base/command_line.h"
+@@ -11,6 +11,7 @@
+ #include "base/feature_list.h"
  #include "base/functional/bind.h"
  #include "base/metrics/user_metrics.h"
 +#include "base/no_destructor.h"
  #include "build/build_config.h"
  #include "chrome/browser/app_mode/app_mode_utils.h"
  #include "chrome/browser/profiles/profile.h"
-@@ -21,9 +22,10 @@
+@@ -22,9 +23,10 @@
  #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
  #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
  #include "chrome/browser/ui/browser_window_state.h"
@@ -738,7 +738,7 @@
  #include "chrome/browser/ui/unload_controller.h"
  #include "chrome/browser/ui/views/frame/browser_frame_view.h"
  #include "chrome/browser/ui/views/frame/browser_native_widget.h"
-@@ -31,16 +33,21 @@
+@@ -32,16 +34,21 @@
  #include "chrome/browser/ui/views/frame/browser_root_view.h"
  #include "chrome/browser/ui/views/frame/browser_view.h"
  #include "chrome/browser/ui/views/frame/glass_frame_service.h"
@@ -760,7 +760,7 @@
  #include "ui/views/controls/menu/menu_runner.h"
  #include "ui/views/input_protection/widget_stationarity_monitor.h"
  #include "ui/views/widget/native_widget.h"
-@@ -66,6 +73,42 @@
+@@ -67,6 +74,42 @@
  #endif
  namespace {
  
@@ -803,8 +803,8 @@
  // Helper to track whether a ThemeChange event has been received by the widget.
  class ThemeChangedObserver : public views::WidgetObserver {
   public:
-@@ -499,6 +542,10 @@ ui::ColorProviderKey BrowserWidget::GetC
-           web_app::AppBrowserController::From(browser_view_->browser())) {
+@@ -540,6 +583,10 @@ ui::ColorProviderKey BrowserWidget::GetC
+   if (app_controller) {
      key.app_controller = app_controller;
      key.app_background_color = app_controller->GetBackgroundColor();
 +  } else if (const std::optional<SkColor> page_color =
@@ -841,7 +841,7 @@
    public_deps = [ ":browser_view_header" ]
    deps = [
      ":app_menu_button",
-@@ -964,6 +971,7 @@ source_set("browser_view") {
+@@ -963,6 +970,7 @@ source_set("browser_view") {
      "//components/user_education/common:features",
      "//components/user_education/views",
      "//components/version_info:channel",
@@ -1277,7 +1277,7 @@
  #include "chrome/browser/ui/views/location_bar/content_setting_image_view.h"
  #include "chrome/browser/ui/views/location_bar/extension_debugger_warning_view.h"
  #include "chrome/browser/ui/views/location_bar/location_bar_layout.h"
-@@ -83,6 +84,7 @@
+@@ -86,6 +87,7 @@
  #include "chrome/browser/ui/views/omnibox/omnibox_popup_webui_content.h"
  #include "chrome/browser/ui/views/omnibox/omnibox_view_views.h"
  #include "chrome/browser/ui/views/page_action/page_action_container_view.h"
@@ -1285,8 +1285,8 @@
  #include "chrome/browser/ui/views/page_action/page_action_view_params.h"
  #include "chrome/browser/ui/views/page_info/page_info_bubble_specification.h"
  #include "chrome/browser/ui/views/page_info/page_info_bubble_view.h"
-@@ -699,6 +701,22 @@ OmniboxPopupPresenterDelegate* LocationB
-   return this;
+@@ -746,6 +748,22 @@ LocationBarView::GetOmniboxPopupPresente
+   return omnibox_popup_presenter_;
  }
  
 +std::optional<SkColor> LocationBarView::GetRestingPageCardColor() const {
@@ -1308,20 +1308,22 @@
  OmniboxController* LocationBarView::GetOmniboxController() {
    return omnibox_controller_.get();
  }
-@@ -1100,8 +1118,10 @@ void LocationBarView::OnThemeChanged() {
+@@ -1137,6 +1155,14 @@ void LocationBarView::OnThemeChanged() {
      return;
    }
  
--  const SkColor icon_color =
--      GetColorProvider()->GetColor(kColorOmniboxActionIcon);
-+  SkColor icon_color = GetColorProvider()->GetColor(kColorOmniboxActionIcon);
-+  if (const std::optional<SkColor> page_card = GetRestingPageCardColor()) {
-+    icon_color = GetPageToolbarInkOn(*page_card).icon;
++  // No color id holds the ink of the page card.
++  const std::optional<SkColor> page_card = GetRestingPageCardColor();
++  for (ContentSettingImageView* image_view : content_setting_views_) {
++    image_view->SetIconColor(
++        page_card ? ui::ColorVariant(GetPageToolbarInkOn(*page_card).icon)
++                  : ui::ColorVariant(kColorOmniboxActionIcon));
 +  }
-   for (ContentSettingImageView* image_view : content_setting_views_) {
-     image_view->SetIconColor(icon_color);
-   }
-@@ -1255,6 +1275,10 @@ gfx::Size LocationBarView::PreferredSize
++
+   RefreshBackground();
+   RefreshClearAllButtonIcon();
+ }
+@@ -1300,6 +1326,10 @@ gfx::Size LocationBarView::PreferredSize
  }
  
  SkColor LocationBarView::GetIconLabelBubbleSurroundingForegroundColor() const {
@@ -1332,7 +1334,7 @@
    // If keyword mode is active, then override the "surrounding foreground color"
    // to ensure that the keyword mode separator has a distinct color. Otherwise,
    // fall back to the usual omnibox text color to ensure UI consistency.
-@@ -1271,6 +1295,10 @@ SkAlpha LocationBarView::GetIconLabelBub
+@@ -1316,6 +1346,10 @@ SkAlpha LocationBarView::GetIconLabelBub
  }
  
  SkColor LocationBarView::GetIconLabelBubbleBackgroundColor() const {
@@ -1343,7 +1345,7 @@
    return GetColorProvider()->GetColor(kColorLocationBarBackground);
  }
  
-@@ -1465,6 +1493,31 @@ gfx::Rect LocationBarView::GetLocalBound
+@@ -1580,6 +1614,31 @@ gfx::Rect LocationBarView::GetLocalBound
  }
  
  void LocationBarView::RefreshBackground() {
@@ -1375,7 +1377,7 @@
    const double opacity = hover_animation_.GetCurrentValue();
    const bool is_caret_visible =
        GetOmniboxController()->edit_model()->is_caret_visible();
-@@ -1477,6 +1530,10 @@ void LocationBarView::RefreshBackground(
+@@ -1592,6 +1651,10 @@ void LocationBarView::RefreshBackground(
    SkColor normal = color_provider->GetColor(kColorLocationBarBackground);
    SkColor hovered =
        color_provider->GetColor(kColorLocationBarBackgroundHovered);
@@ -1386,7 +1388,7 @@
  
    background_color_ = gfx::Tween::ColorValueBetween(opacity, normal, hovered);
    if (is_caret_visible) {
-@@ -2425,6 +2482,9 @@ SkColor LocationBarView::GetSecurityChip
+@@ -2595,6 +2658,9 @@ SkColor LocationBarView::GetSecurityChip
    ui::ColorId id = kColorOmniboxText;
    if (security_level == security_state::DANGEROUS) {
      id = kColorOmniboxSecurityChipDangerous;
@@ -1406,7 +1408,7 @@
  #include <string>
  #include <string_view>
  #include <vector>
-@@ -305,6 +306,12 @@ class LocationBarView
+@@ -308,6 +309,12 @@ class LocationBarView
    // presentation_receiver_window_view is about to be sunsetted in a year or so.
    BrowserWindowInterface* browser() { return browser_; }
  
@@ -1419,7 +1421,7 @@
    // LocationIconView::Delegate:
    const LocationBarModel* GetLocationBarModel() const override;
    bool IsEditingOrEmpty() const override;
-@@ -624,6 +631,10 @@ class LocationBarView
+@@ -652,6 +659,10 @@ class LocationBarView
    // Animation to change whole location bar background color on hover.
    gfx::SlideAnimation hover_animation_{this};
  
@@ -1432,7 +1434,7 @@
    const bool is_popup_mode_;
 --- a/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
 +++ b/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
-@@ -58,6 +58,7 @@
+@@ -59,6 +59,7 @@
  #include "chrome/browser/ui/view_ids.h"
  #include "chrome/browser/ui/views/chrome_layout_provider.h"
  #include "chrome/browser/ui/views/frame/contents_web_view.h"
@@ -1440,7 +1442,7 @@
  #include "chrome/browser/ui/views/location_bar/icon_label_bubble_view.h"
  #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
  #include "chrome/browser/ui/views/omnibox/omnibox_placeholder_util.h"
-@@ -1418,8 +1419,15 @@ int OmniboxViewViews::GetOmniboxTextLeng
+@@ -1442,8 +1443,15 @@ int OmniboxViewViews::GetOmniboxTextLeng
  }
  
  void OmniboxViewViews::SetEmphasis(bool emphasize, const gfx::Range& range) {

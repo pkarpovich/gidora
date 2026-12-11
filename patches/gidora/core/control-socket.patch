@@ -1,6 +1,6 @@
 --- a/chrome/browser/BUILD.gn
 +++ b/chrome/browser/BUILD.gn
-@@ -1041,6 +1041,18 @@ source_set("core") {
+@@ -1044,6 +1044,18 @@ source_set("core") {
      "file_select_helper.cc",
      "font_family_cache.cc",
      "font_family_cache.h",
@@ -21,7 +21,7 @@
      "helium_noise/helium_noise_settings.h",
 --- a/chrome/browser/chrome_browser_main.cc
 +++ b/chrome/browser/chrome_browser_main.cc
-@@ -41,6 +41,7 @@
+@@ -42,6 +42,7 @@
  #include "chrome/browser/enterprise/chrome_browser_main_extra_parts_enterprise.h"
  #include "chrome/browser/first_run/bookmark_importer.h"
  #include "chrome/browser/first_run/first_run_features.h"
@@ -29,7 +29,7 @@
  #include "chrome/browser/gpu/chrome_browser_main_extra_parts_gpu.h"
  #include "chrome/browser/language/url_language_histogram_factory.h"
  #include "chrome/browser/lifetime/browser_shutdown.h"
-@@ -1735,6 +1736,9 @@ void ChromeBrowserMainParts::PostBrowser
+@@ -1766,6 +1767,9 @@ void ChromeBrowserMainParts::PostBrowser
      chrome_extra_part->PostBrowserStart();
    }
  
@@ -39,7 +39,7 @@
    browser_process_->browser_policy_connector()->OnBrowserStarted();
  
  #if BUILDFLAG(ENABLE_PROCESS_SINGLETON)
-@@ -2236,6 +2240,8 @@ void ChromeBrowserMainParts::PostMainMes
+@@ -2267,6 +2271,8 @@ void ChromeBrowserMainParts::PostMainMes
  
    web_usb_detector_.reset();
  
@@ -648,7 +648,7 @@
 +#endif  // CHROME_BROWSER_GIDORA_CONTROL_CONTROL_SERVER_H_
 --- a/chrome/browser/prefs/browser_prefs.cc
 +++ b/chrome/browser/prefs/browser_prefs.cc
-@@ -34,6 +34,7 @@
+@@ -37,6 +37,7 @@
  #include "chrome/browser/enterprise/util/managed_browser_utils.h"
  #include "chrome/browser/external_protocol/external_protocol_handler.h"
  #include "chrome/browser/first_run/first_run.h"
@@ -656,7 +656,7 @@
  #include "chrome/browser/glic/gemini_enterprise/geic_pref_names.h"
  #include "chrome/browser/glic/glic_pref_names.h"
  #include "chrome/browser/glic/suggestions/contextual_cueing_prefs.h"
-@@ -1774,6 +1775,7 @@ void RegisterLocalState(PrefRegistrySimp
+@@ -1841,6 +1842,7 @@ void RegisterLocalState(PrefRegistrySimp
    ProfileNetworkContextService::RegisterLocalStatePrefs(registry);
    profiles::RegisterPrefs(registry);
    feature_engagement::RegisterLocalStatePrefs(registry);
