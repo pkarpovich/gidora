@@ -1,0 +1,251 @@
+--- a/chrome/BUILD.gn
++++ b/chrome/BUILD.gn
+@@ -1188,6 +1188,12 @@ if (is_win) {
+     }
+   }
+ 
++  bundle_data("gidora_language_model_library") {
++    sources = [ "$root_out_dir/libgidora_language_model.dylib" ]
++    outputs = [ "{{bundle_contents_dir}}/Libraries/{{source_file_part}}" ]
++    public_deps = [ "//chrome/browser/gidora/language_model:bridge" ]
++  }
++
+   # Add the SwiftShader .dylibs in the MODULE_DIR of Chromium.app
+   if (enable_swiftshader) {
+     bundle_data("swiftshader_binaries") {
+@@ -1418,6 +1424,7 @@ if (is_win) {
+       ":aperitif_library",
+       ":chrome_framework_helpers",
+       ":chrome_framework_resources",
++      ":gidora_language_model_library",
+       ":optimization_guide_library",
+       ":widevine_cdm_library",
+       "//chrome/browser/web_applications/isolated_web_apps/key_distribution/preload:component_bundle",
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1053,6 +1053,8 @@ source_set("core") {
+     "gidora/control/page_session.h",
+     "gidora/control/tab_commands.cc",
+     "gidora/control/tab_commands.h",
++    "gidora/language_model/language_model.cc",
++    "gidora/language_model/language_model.h",
+     "global_features.cc",
+     "helium_noise/helium_noise_settings.cc",
+     "helium_noise/helium_noise_settings.h",
+--- /dev/null
++++ b/chrome/browser/gidora/language_model/BUILD.gn
+@@ -0,0 +1,40 @@
++# Copyright 2026 The Gidora Authors
++# You can use, redistribute, and/or modify this source code under
++# the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++import("//build/config/mac/mac_sdk.gni")
++
++if (current_cpu == "x64") {
++  _arch = "x86_64"
++} else {
++  _arch = current_cpu
++}
++
++# FoundationModels has no C or Objective-C headers, and the macOS toolchain of
++# Chromium has no Swift tool, so the system compiler makes a library with one C
++# function.
++action("bridge") {
++  script = "//build/gn_run_binary.py"
++  sources = [ "bridge.swift" ]
++  outputs = [ "$root_out_dir/libgidora_language_model.dylib" ]
++  args = [
++    "/usr/bin/xcrun",
++    "swiftc",
++    "-O",
++    "-parse-as-library",
++    "-emit-library",
++    "-sdk",
++    rebase_path(mac_sdk_path, root_build_dir),
++    "-target",
++    "$_arch-apple-macosx$mac_deployment_target",
++    "-module-name",
++    "GidoraLanguageModel",
++    "-Xlinker",
++    "-install_name",
++    "-Xlinker",
++    "@rpath/libgidora_language_model.dylib",
++    "-o",
++    rebase_path(outputs[0], root_build_dir),
++    rebase_path("bridge.swift", root_build_dir),
++  ]
++}
+--- /dev/null
++++ b/chrome/browser/gidora/language_model/bridge.swift
+@@ -0,0 +1,51 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++import Foundation
++
++// The form of the sampling option that this file uses is in the SDK of
++// macOS 27.
++#if canImport(FoundationModels, _version: 2)
++import FoundationModels
++#endif
++
++public typealias GidoraLanguageModelCallback =
++    @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Void
++
++// Calls `callback` one time, on any thread, with the answer of the on-device
++// model, or with nil when there is no model or it fails. The answer is valid
++// only during the call.
++@_cdecl("gidora_language_model_ask")
++public func gidoraLanguageModelAsk(
++    _ instructions: UnsafePointer<CChar>, _ prompt: UnsafePointer<CChar>,
++    _ context: UnsafeMutableRawPointer?, _ callback: GidoraLanguageModelCallback
++) {
++    #if canImport(FoundationModels, _version: 2)
++    guard #available(macOS 26, *) else {
++        callback(context, nil)
++        return
++    }
++    let instructions = String(cString: instructions)
++    let prompt = String(cString: prompt)
++    nonisolated(unsafe) let context = context
++    Task {
++        guard case .available = SystemLanguageModel.default.availability else {
++            callback(context, nil)
++            return
++        }
++        do {
++            let session = LanguageModelSession(instructions: instructions)
++            // Greedy sampling gives the same answer for the same input.
++            let answer = try await session.respond(
++                to: prompt, options: GenerationOptions(samplingMode: .greedy)
++            ).content
++            answer.withCString { callback(context, $0) }
++        } catch {
++            callback(context, nil)
++        }
++    }
++    #else
++    callback(context, nil)
++    #endif
++}
+--- /dev/null
++++ b/chrome/browser/gidora/language_model/language_model.cc
+@@ -0,0 +1,79 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/gidora/language_model/language_model.h"
++
++#include <memory>
++#include <utility>
++
++#include "base/apple/bundle_locations.h"
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/mac/mac_util.h"
++#include "base/native_library.h"
++#include "base/task/bind_post_task.h"
++#include "base/task/thread_pool.h"
++
++namespace gidora {
++
++namespace {
++
++using AnswerCallback = base::OnceCallback<void(std::optional<std::string>)>;
++using AskFunction = void (*)(const char* instructions,
++                             const char* prompt,
++                             void* context,
++                             void (*callback)(void* context,
++                                              const char* answer));
++
++AskFunction LoadAskFunction() {
++  if (base::mac::MacOSMajorVersion() < 26) {
++    return nullptr;
++  }
++  const base::NativeLibrary library =
++      base::LoadNativeLibrary(base::apple::FrameworkBundlePath()
++                                  .Append("Libraries")
++                                  .Append("libgidora_language_model.dylib"),
++                              nullptr);
++  if (!library) {
++    return nullptr;
++  }
++  return reinterpret_cast<AskFunction>(
++      base::GetFunctionPointerFromNativeLibrary(library,
++                                                "gidora_language_model_ask"));
++}
++
++void OnAnswer(void* context, const char* answer) {
++  const std::unique_ptr<AnswerCallback> callback(
++      static_cast<AnswerCallback*>(context));
++  std::move(*callback).Run(answer ? std::optional<std::string>(answer)
++                                  : std::nullopt);
++}
++
++void Ask(const std::string& instructions,
++         const std::string& prompt,
++         AnswerCallback callback) {
++  static const AskFunction ask = LoadAskFunction();
++  if (!ask) {
++    std::move(callback).Run(std::nullopt);
++    return;
++  }
++  ask(instructions.c_str(), prompt.c_str(),
++      std::make_unique<AnswerCallback>(std::move(callback)).release(),
++      &OnAnswer);
++}
++
++}  // namespace
++
++void AskLanguageModel(std::string instructions,
++                      std::string prompt,
++                      AnswerCallback callback) {
++  // Loading the library reads the disk, so it stays off the UI thread.
++  base::ThreadPool::PostTask(
++      FROM_HERE, {base::MayBlock()},
++      base::BindOnce(&Ask, std::move(instructions), std::move(prompt),
++                     base::BindPostTaskToCurrentDefault(std::move(callback))));
++}
++
++}  // namespace gidora
+--- /dev/null
++++ b/chrome/browser/gidora/language_model/language_model.h
+@@ -0,0 +1,25 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_GIDORA_LANGUAGE_MODEL_LANGUAGE_MODEL_H_
++#define CHROME_BROWSER_GIDORA_LANGUAGE_MODEL_LANGUAGE_MODEL_H_
++
++#include <optional>
++#include <string>
++
++#include "base/functional/callback_forward.h"
++
++namespace gidora {
++
++// Asks the on-device language model of macOS 26 or later. `callback` runs on
++// the sequence of the caller with the answer, or with nullopt when the Mac has
++// no model or the model fails. An answer takes about a second.
++void AskLanguageModel(
++    std::string instructions,
++    std::string prompt,
++    base::OnceCallback<void(std::optional<std::string>)> callback);
++
++}  // namespace gidora
++
++#endif  // CHROME_BROWSER_GIDORA_LANGUAGE_MODEL_LANGUAGE_MODEL_H_
+--- a/chrome/installer/mac/signing/parts.py
++++ b/chrome/installer/mac/signing/parts.py
+@@ -175,6 +175,7 @@ def get_parts(config):
+ 
+     dylibs = [
+         'libaperitif.dylib',
++        'libgidora_language_model.dylib',
+         'libvulkan.dylib',
+     ]
+     if config.enable_swiftshader:

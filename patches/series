@@ -35,3 +35,4 @@ gidora/ui/native-frame-materials-default.patch
 gidora/ui/group-background-links.patch
 gidora/ui/toolbar-beside-tabs.patch
 gidora/ui/close-inactive-tabs.patch
+gidora/core/language-model.patch
