@@ -14,3 +14,5 @@ gidora/ui/toolbar-beside-tabs.patch
 gidora/ui/close-inactive-tabs.patch
 gidora/core/language-model.patch
 gidora/ui/name-link-groups.patch
+gidora/core/config-file.patch
+gidora/core/config-extensions.patch

@@ -48,20 +48,28 @@ class Fixture:
         self.server.shutdown()
 
 
+def make_profile(prefs=None):
+    profile = Path(tempfile.mkdtemp(prefix='gidora-e2e-'))
+    (profile / 'Default').mkdir()
+    preferences = {'helium': {'completed_onboarding': True,
+                              'services': {'schema_version': 1, 'user_consented': False}},
+                   **(prefs or {})}
+    (profile / 'Default' / 'Preferences').write_text(json.dumps(preferences))
+    return profile
+
+
 class Browser:
-    def __init__(self, url, enabled=True, extra=(), prefs=None):
+    def __init__(self, url, enabled=True, extra=(), prefs=None, profile=None):
         self.url = url
         self.enabled = enabled
         self.extra = list(extra)
         self.prefs = prefs or {}
+        self.owned = profile is None
+        self.profile = profile
 
     def __enter__(self):
-        self.profile = Path(tempfile.mkdtemp(prefix='gidora-e2e-'))
-        (self.profile / 'Default').mkdir()
-        preferences = {'helium': {'completed_onboarding': True,
-                                  'services': {'schema_version': 1, 'user_consented': False}},
-                       **self.prefs}
-        (self.profile / 'Default' / 'Preferences').write_text(json.dumps(preferences))
+        if self.owned:
+            self.profile = make_profile(self.prefs)
         if self.enabled:
             local_state = {'gidora': {'control_socket': {'enabled': True}}}
             (self.profile / 'Local State').write_text(json.dumps(local_state))
@@ -80,7 +88,8 @@ class Browser:
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.wait()
-        shutil.rmtree(self.profile, ignore_errors=True)
+        if self.owned:
+            shutil.rmtree(self.profile, ignore_errors=True)
 
     def wait_until_started(self):
         deadline = time.time() + STARTUP_SECONDS
@@ -417,6 +426,133 @@ def inactive_tab_cases(fixture):
         check('background tabs stay when the pref is off', len(tabs(browser)) == 2, tabs(browser))
 
 
+UBLOCK = 'blockjmkbacgjkknlgpkjjiijinjdanf'
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def launch_with_config(fixture, profile, config, until=lambda status: True):
+    config_dir = profile / 'config'
+    config_dir.mkdir(exist_ok=True)
+    if config is None:
+        (config_dir / 'config.json').unlink(missing_ok=True)
+    else:
+        (config_dir / 'config.json').write_text(config if isinstance(config, str) else json.dumps(config))
+    status_file = profile / 'Default' / 'Gidora Config Status.json'
+    status_file.unlink(missing_ok=True)
+    with Browser(fixture.url, enabled=False, profile=profile):
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            status = read_json(status_file)
+            if status and until(status):
+                break
+            time.sleep(0.2)
+    preferences = json.loads((profile / 'Default' / 'Preferences').read_text())
+    return preferences, read_json(status_file) or {}
+
+
+def pref(preferences, dotted):
+    value = preferences
+    for part in dotted.split('.'):
+        if not isinstance(value, dict) or part not in value:
+            return None
+        value = value[part]
+    return value
+
+
+def ublock_data(profile):
+    default = profile / 'Default'
+    return [path for path in (default / 'Local Extension Settings' / UBLOCK,
+                              default / 'IndexedDB' / f'chrome-extension_{UBLOCK}_0.indexeddb.leveldb')
+            if path.exists()]
+
+
+def config_cases(fixture):
+    profile = make_profile()
+    try:
+        preferences, status = launch_with_config(fixture, profile, None)
+        check('config: no file is reported and nothing changes',
+              status.get('read') == 'no file' and pref(preferences, 'gidora.tabs.close_inactive_tabs') is None, status)
+
+        settings = {'gidora.tabs.close_inactive_tabs': True,
+                    'gidora.tabs.group_background_links': 'yes',
+                    'browser.show_home_button': True}
+        listed = [{'id': UBLOCK, 'pinned': True}]
+        reconciled = lambda status: 'reconcile' in status.get('extensions', {})
+        preferences, status = launch_with_config(fixture, profile, {'version': 1, 'settings': settings,
+                                                                    'extensions': listed}, until=reconciled)
+        check('config: an allowed setting applies',
+              pref(preferences, 'gidora.tabs.close_inactive_tabs') is True
+              and pref(status, 'settings.applied') == ['gidora.tabs.close_inactive_tabs'], status)
+        check('config: a wrong type and a key off the list are skipped',
+              pref(status, 'settings.skipped') == {'gidora.tabs.group_background_links': 'wrong type',
+                                                   'browser.show_home_button': 'not allowed'}
+              and pref(preferences, 'browser.show_home_button') is None, status)
+        check('config: the pinned list follows the file',
+              pref(preferences, 'extensions.pinned_extensions') == [UBLOCK]
+              and pref(status, 'extensions.reconcile') == 'ok', (status, pref(preferences, 'extensions')))
+        check('config: uBlock has data while it is listed', ublock_data(profile) != [], profile)
+
+        preferences['gidora']['tabs']['close_inactive_tabs'] = False
+        (profile / 'Default' / 'Preferences').write_text(json.dumps(preferences))
+        missing = 'a' * 32
+        preferences, status = launch_with_config(fixture, profile, {
+            'version': 1, 'settings': {'gidora.tabs.close_inactive_tabs': True},
+            'extensions': [{'id': UBLOCK}, {'id': missing}]}, until=reconciled)
+        check('config: the file wins over a value changed in the UI',
+              pref(preferences, 'gidora.tabs.close_inactive_tabs') is True, status)
+        check('config: an install without Helium services consent is reported',
+              'Helium services' in str(pref(status, f'extensions.failed.{missing}')), status)
+        check('config: an unpinned entry leaves the toolbar',
+              pref(preferences, 'extensions.pinned_extensions') == [], pref(preferences, 'extensions'))
+
+        for name, extensions in (('an empty list', []), ('a duplicate id', [{'id': UBLOCK}, {'id': UBLOCK}]),
+                                ('an upper-case id', [{'id': UBLOCK.upper()}])):
+            preferences, status = launch_with_config(fixture, profile, {'version': 1, 'extensions': extensions},
+                                                     until=reconciled)
+            check(f'config: {name} skips the extension pass',
+                  str(pref(status, 'extensions.reconcile')).startswith('skipped:') and ublock_data(profile) != [],
+                  status)
+
+        preferences, status = launch_with_config(fixture, profile, '{"version": 1,')
+        check('config: broken JSON is reported and the browser starts',
+              status.get('read') == 'the file is not a JSON object', status)
+
+        purged = lambda status: pref(status, 'extensions.ublock') == 'data deleted'
+        preferences, status = launch_with_config(fixture, profile, {'version': 1, 'extensions': [{'id': missing}]},
+                                                 until=purged)
+        check('config: uBlock left out of the list loses its data',
+              pref(status, 'extensions.ublock') == 'data deleted' and ublock_data(profile) == []
+              and pref(preferences, 'gidora.config.ublock_data_may_exist') is False,
+              (status, ublock_data(profile)))
+
+        preferences, status = launch_with_config(fixture, profile, {'version': 1, 'extensions': [{'id': missing}]},
+                                                 until=reconciled)
+        check('config: a launch without uBlock keeps it off',
+              status.get('read') == 'ok' and ublock_data(profile) == [] and 'ublock' not in status.get('extensions', {}),
+              status)
+
+        preferences, status = launch_with_config(fixture, profile, None, until=lambda status: ublock_data(profile))
+        check('config: without a file uBlock is stock again', ublock_data(profile) != [], status)
+        preferences, status = launch_with_config(fixture, profile, {'version': 1, 'extensions': [{'id': missing}]},
+                                                 until=purged)
+        check('config: uBlock data from a launch without a file is deleted too',
+              pref(status, 'extensions.ublock') == 'data deleted' and ublock_data(profile) == [], status)
+
+        preferences, status = launch_with_config(fixture, profile, {'version': 1, 'extensions': [{'id': UBLOCK}]},
+                                                 until=reconciled)
+        check('config: uBlock listed again loads and keeps data',
+              ublock_data(profile) != [] and pref(preferences, 'gidora.config.ublock_data_may_exist') is True,
+              status)
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
+
+
 def main():
     for path in (BROWSER, CTL):
         if not path.exists():
@@ -433,6 +569,7 @@ def main():
                   len(tabs(browser)) == 1 and tabs(browser)[0]['active'], tabs(browser))
         internal_page_cases()
         inactive_tab_cases(fixture)
+        config_cases(fixture)
     if failures:
         print(f'\n{len(failures)} failed: ' + '; '.join(failures))
         sys.exit(1)

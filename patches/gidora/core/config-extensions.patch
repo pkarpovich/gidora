@@ -1,0 +1,547 @@
+--- a/chrome/browser/extensions/chrome_extension_system.cc
++++ b/chrome/browser/extensions/chrome_extension_system.cc
+@@ -303,6 +303,9 @@ void ChromeExtensionSystem::Shared::Init
+     component_loader->AddDefaultComponentExtensions(skip_session_extensions);
+   }
+ #else
++  if (gidora_config_) {
++    component_loader->SetGidoraLoadUBlock(gidora_config_->ShouldLoadUBlock());
++  }
+   component_loader->AddDefaultComponentExtensions(skip_session_extensions);
+ #endif
+ 
+@@ -315,6 +318,11 @@ void ChromeExtensionSystem::Shared::Init
+   InitInstallGates();
+ 
+   extension_service_->Init();
++  if (gidora_config_) {
++    ready_.Post(FROM_HERE,
++                base::BindOnce(&gidora::config::ConfigApplier::ApplyExtensions,
++                               gidora_config_->GetWeakPtr()));
++  }
+ 
+   // Make sure ExtensionSyncService is created.
+   ExtensionSyncService::Get(profile_);
+--- a/chrome/browser/extensions/component_loader.cc
++++ b/chrome/browser/extensions/component_loader.cc
+@@ -660,6 +660,19 @@ void ComponentLoader::AddUBlock() {
+   }
+ }
+ 
++scoped_refptr<const Extension> ComponentLoader::CreateGidoraUBlock() {
++  std::optional<base::DictValue> manifest = ParseManifest(
++      ui::ResourceBundle::GetSharedInstance().LoadDataResourceString(
++          IDR_UBLOCK_MANIFEST_JSON));
++  if (!manifest) {
++    return nullptr;
++  }
++  ComponentExtensionInfo info(std::move(*manifest),
++                              base::FilePath(FILE_PATH_LITERAL("ublock")));
++  std::u16string error;
++  return CreateExtension(info, &error);
++}
++
+ void ComponentLoader::AddExtstoreFixups() {
+   Add(IDR_EXTSTORE_FIXUPS_MANIFEST_JSON,
+       base::FilePath(FILE_PATH_LITERAL("extstore_fixups")));
+@@ -742,7 +755,9 @@ void ComponentLoader::AddDefaultComponen
+ 
+   if (!skip_session_components) {
+     AddWebStoreApp();
+-    AddUBlock();
++    if (gidora_load_ublock_) {
++      AddUBlock();
++    }
+     AddExtstoreFixups();
+ #if BUILDFLAG(IS_CHROMEOS)
+     AddChromeApp();
+--- a/chrome/browser/extensions/component_loader.h
++++ b/chrome/browser/extensions/component_loader.h
+@@ -122,6 +122,14 @@ class ComponentLoader : public KeyedServ
+   // platforms this `skip_session_components` is expected to be unset.
+   void AddDefaultComponentExtensions(bool skip_session_components);
+ 
++  // Gidora's config file can leave uBlock Origin out. Call before
++  // AddDefaultComponentExtensions().
++  void SetGidoraLoadUBlock(bool load) { gidora_load_ublock_ = load; }
++
++  // uBlock Origin as an Extension that is never added or loaded, for deleting
++  // its data while it is left out.
++  scoped_refptr<const Extension> CreateGidoraUBlock();
++
+   // Similar to above but adds the default component extensions for kiosk mode.
+   void AddDefaultComponentExtensionsForKioskMode(bool skip_session_components);
+ 
+@@ -291,6 +299,8 @@ class ComponentLoader : public KeyedServ
+ 
+   bool ignore_allowlist_for_testing_;
+ 
++  bool gidora_load_ublock_ = true;
++
+ #if BUILDFLAG(IS_CHROMEOS)
+   // Ids of extensions that are being loaded on file task runner.
+   ExtensionIdSet pending_extension_ids_;
+--- a/chrome/browser/gidora/config/config_applier.cc
++++ b/chrome/browser/gidora/config/config_applier.cc
+@@ -4,20 +4,39 @@
+ 
+ #include "chrome/browser/gidora/config/config_applier.h"
+ 
++#include <algorithm>
++#include <set>
+ #include <string_view>
+ #include <utility>
+ 
+-#include "base/containers/contains.h"
+ #include "base/files/file_util.h"
++#include "base/functional/bind.h"
+ #include "base/json/json_writer.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "base/threading/thread_restrictions.h"
++#include "chrome/browser/extensions/component_loader.h"
++#include "chrome/browser/extensions/data_deleter.h"
++#include "chrome/browser/extensions/webstore_install_with_prompt.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/tabs/tab_strip_prefs.h"
+ #include "chrome/common/chrome_constants.h"
++#include "components/helium_services/extension_ids.h"
++#include "components/helium_services/helium_services_helpers.h"
+ #include "components/helium_services/pref_names.h"
++#include "components/pref_registry/pref_registry_syncable.h"
+ #include "components/prefs/pref_service.h"
++#include "extensions/browser/disable_reason.h"
++#include "extensions/browser/extension_prefs.h"
++#include "extensions/browser/extension_registrar.h"
++#include "extensions/browser/extension_registry.h"
++#include "extensions/browser/install_prompt_data.h"
++#include "extensions/browser/uninstall_reason.h"
++#include "extensions/common/extension.h"
++#include "extensions/common/permissions/permissions_data.h"
+ 
+ // The same one-line definition as in profile_impl.cc: thread_restrictions.h
+ // lets only friend classes allow blocking, and adding a friend there would
+@@ -28,6 +47,8 @@ namespace gidora::config {
+ 
+ namespace {
+ 
++using extensions::ExtensionRegistry;
++
+ // Settings the file may set. Each is a toggle on chrome://settings.
+ constexpr std::string_view kAllowedSettings[] = {
+     tabs::kGidoraCloseInactiveTabs,
+@@ -36,12 +57,70 @@ constexpr std::string_view kAllowedSetti
+     prefs::kHeliumUBlockAssetsEnabled,
+ };
+ 
++// The importer's silent Web Store install, which keeps FROM_WEBSTORE, the
++// store signature check and the permissions of the store manifest.
++class SilentInstaller : public extensions::WebstoreInstallWithPrompt {
++ public:
++  using WebstoreInstallWithPrompt::WebstoreInstallWithPrompt;
++
++ private:
++  ~SilentInstaller() override = default;
++
++  std::unique_ptr<extensions::InstallPromptData> CreateInstallPrompt()
++      const override {
++    return nullptr;
++  }
++  bool ShouldShowPostInstallUI() const override { return false; }
++
++  // A theme or an app would install and then fall outside the reconcile.
++  void OnManifestParsed() override {
++    scoped_refptr<const extensions::Extension> extension =
++        GetLocalizedExtensionForDisplay();
++    if (!extension || !extension->is_extension()) {
++      CompleteInstall(extensions::webstore_install::OTHER_ERROR,
++                      "not an extension");
++      return;
++    }
++    WebstoreInstallWithPrompt::OnManifestParsed();
++  }
++
++  void OnInstallPromptDone(
++      ExtensionInstallPrompt::DoneCallbackPayload payload) override {
++    // For an extension that appeared in the meantime the base class would
++    // enable it even when it is disabled; the file decides that instead.
++    if (ExtensionRegistry::Get(profile())->GetExtensionById(
++            id(), ExtensionRegistry::EVERYTHING)) {
++      CompleteInstall(extensions::webstore_install::SUCCESS, std::string());
++      return;
++    }
++    WebstoreInstallWithPrompt::OnInstallPromptDone(std::move(payload));
++  }
++};
++
++// Web Store extensions the user installed. Themes, apps, shared modules,
++// components, policy and unpacked extensions are not the file's.
++bool IsManaged(const extensions::Extension& extension) {
++  return extension.is_extension() &&
++         extension.location() == extensions::mojom::ManifestLocation::kInternal;
++}
++
++// An unpacked build with a "key" in its manifest has the Store id, and stays
++// the developer's.
++bool FileDecides(const extensions::Extension* extension) {
++  return !extension || IsManaged(*extension) ||
++         extension->id() == helium::kUBlockOriginComponentId;
++}
++
+ void WriteFile(const base::FilePath& path, const std::string& contents) {
+   base::WriteFile(path, contents);
+ }
+ 
+ }  // namespace
+ 
++void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
++  registry->RegisterBooleanPref(kUBlockDataMayExist, true);
++}
++
+ // static
+ bool ConfigApplier::AppliesTo(Profile* profile) {
+   return profile->IsRegularProfile() &&
+@@ -58,6 +137,10 @@ ConfigApplier::ConfigApplier(Profile* pr
+ 
+ ConfigApplier::~ConfigApplier() = default;
+ 
++base::WeakPtr<ConfigApplier> ConfigApplier::GetWeakPtr() {
++  return weak_factory_.GetWeakPtr();
++}
++
+ void ConfigApplier::ApplySettings() {
+   const base::FilePath path = GetConfigPath();
+   {
+@@ -85,7 +168,7 @@ void ConfigApplier::ApplySettings() {
+   for (const auto [key, value] : config_.settings) {
+     const PrefService::Preference* pref = prefs->FindPreference(key);
+     const char* reason = nullptr;
+-    if (!base::Contains(kAllowedSettings, key)) {
++    if (!std::ranges::contains(kAllowedSettings, key)) {
+       reason = "not allowed";
+     } else if (!pref) {
+       reason = "not registered";
+@@ -110,6 +193,228 @@ void ConfigApplier::ApplySettings() {
+   WriteStatus();
+ }
+ 
++bool ConfigApplier::ShouldLoadUBlock() {
++  PrefService* prefs = profile_->GetPrefs();
++  if (!config_.found) {
++    prefs->SetBoolean(kUBlockDataMayExist, true);
++    return true;
++  }
++  if (!config_.error.empty() || !config_.extensions) {
++    // Keep the last decision: true unless a valid file left uBlock out and
++    // its data is already gone.
++    return prefs->GetBoolean(kUBlockDataMayExist);
++  }
++  const bool listed = std::ranges::contains(
++      *config_.extensions, std::string_view(helium::kUBlockOriginComponentId),
++      &ExtensionEntry::id);
++  if (listed) {
++    prefs->SetBoolean(kUBlockDataMayExist, true);
++  }
++  return listed;
++}
++
++void ConfigApplier::ApplyExtensions() {
++  if (!config_.found || !config_.error.empty()) {
++    return;
++  }
++  base::DictValue* status = status_.EnsureDict("extensions");
++  if (!config_.extensions) {
++    status->Set("reconcile", "skipped: " + config_.extensions_error);
++    WriteStatus();
++    return;
++  }
++  auto* registry = ExtensionRegistry::Get(profile_);
++  auto* registrar = extensions::ExtensionRegistrar::Get(profile_);
++  if (!registrar->extensions_enabled()) {
++    // With --disable-extensions installed extensions are not in the registry
++    // and would all look missing.
++    status->Set("reconcile", "skipped: extensions are disabled");
++    WriteStatus();
++    return;
++  }
++  status->Set("reconcile", "ok");
++  std::set<std::string> listed;
++  for (const ExtensionEntry& entry : *config_.extensions) {
++    listed.insert(entry.id);
++  }
++
++  base::ListValue uninstalled;
++  for (const auto& extension : registry->GenerateInstalledExtensionsSet()) {
++    if (!IsManaged(*extension) || listed.contains(extension->id())) {
++      continue;
++    }
++    std::u16string error;
++    if (registrar->UninstallExtension(
++            extension->id(), extensions::UNINSTALL_REASON_INTERNAL_MANAGEMENT,
++            &error)) {
++      uninstalled.Append(extension->id());
++    } else {
++      status->EnsureDict("failed")->Set(extension->id(),
++                                        base::UTF16ToUTF8(error));
++    }
++  }
++  status->Set("uninstalled", std::move(uninstalled));
++
++  for (const ExtensionEntry& entry : *config_.extensions) {
++    const extensions::Extension* extension =
++        registry->GetInstalledExtension(entry.id);
++    if (!extension) {
++      if (entry.id != helium::kUBlockOriginComponentId) {
++        Install(entry);
++      }
++    } else if (FileDecides(extension)) {
++      ApplyEnabled(entry);
++    }
++  }
++
++  if (!listed.contains(helium::kUBlockOriginComponentId) &&
++      profile_->GetPrefs()->GetBoolean(kUBlockDataMayExist)) {
++    PurgeUBlock();
++  }
++  SetPins();
++  WriteStatus();
++}
++
++void ConfigApplier::ApplyEnabled(const ExtensionEntry& entry) {
++  auto* registrar = extensions::ExtensionRegistrar::Get(profile_);
++  if (!entry.enabled) {
++    if (registrar->IsExtensionEnabled(entry.id)) {
++      registrar->DisableExtension(
++          entry.id, {extensions::disable_reason::DISABLE_USER_ACTION});
++    }
++    return;
++  }
++  // Only undo the user's own disable; a permission increase or a blocklist
++  // stays with Chrome's own flow.
++  if (extensions::ExtensionPrefs::Get(profile_)->HasOnlyDisableReason(
++          entry.id, extensions::disable_reason::DISABLE_USER_ACTION)) {
++    registrar->EnableExtension(entry.id);
++  }
++}
++
++void ConfigApplier::Install(const ExtensionEntry& entry) {
++  if (!helium::ShouldAccessExtensionService(*profile_->GetPrefs())) {
++    status_.EnsureDict("extensions")
++        ->EnsureDict("failed")
++        ->Set(entry.id, "Helium services are off or not accepted yet");
++    return;
++  }
++  auto* extension_prefs = extensions::ExtensionPrefs::Get(profile_);
++  const bool added_disable =
++      !entry.enabled &&
++      !extension_prefs->HasDisableReason(
++          entry.id, extensions::disable_reason::DISABLE_USER_ACTION);
++  if (added_disable) {
++    // Set before the install, so the new extension is never activated.
++    extension_prefs->AddDisableReason(
++        entry.id, extensions::disable_reason::DISABLE_USER_ACTION);
++  }
++  ++pending_installs_;
++  auto installer = base::MakeRefCounted<SilentInstaller>(
++      entry.id, profile_, gfx::NativeWindow(),
++      base::BindOnce(
++          [](base::WeakPtr<ConfigApplier> applier, ExtensionEntry entry,
++             bool added_disable, bool success, const std::string& error,
++             extensions::webstore_install::Result result) {
++            if (applier) {
++              applier->OnInstalled(entry, added_disable, success, error,
++                                   result);
++            }
++          },
++          weak_factory_.GetWeakPtr(), entry, added_disable));
++  installer->BeginInstall();
++}
++
++void ConfigApplier::OnInstalled(const ExtensionEntry& entry,
++                                bool added_disable,
++                                bool success,
++                                const std::string& error,
++                                int result) {
++  base::DictValue* status = status_.EnsureDict("extensions");
++  const extensions::Extension* extension =
++      ExtensionRegistry::Get(profile_)->GetInstalledExtension(entry.id);
++  if (success && extension && !FileDecides(extension)) {
++    status->EnsureDict("failed")->Set(entry.id,
++                                      "an unpacked build has this id");
++  } else if (success && extension) {
++    ApplyEnabled(entry);
++    base::ListValue permissions;
++    for (const extensions::PermissionMessage& message :
++         extension->permissions_data()->GetPermissionMessages()) {
++      // Past a few sites the message is a summary and the sites go here.
++      std::u16string text = message.message();
++      if (!message.submessages().empty()) {
++        text += u": " + base::JoinString(message.submessages(), u", ");
++      }
++      permissions.Append(text);
++    }
++    status->EnsureDict("installed")->Set(entry.id, std::move(permissions));
++  } else {
++    if (added_disable && !extension) {
++      // A later manual install must not inherit the disable from this attempt.
++      extensions::ExtensionPrefs::Get(profile_)->RemoveDisableReason(
++          entry.id, extensions::disable_reason::DISABLE_USER_ACTION);
++    }
++    status->EnsureDict("failed")->Set(
++        entry.id, error.empty()
++                      ? "install result " + base::NumberToString(result)
++                      : error);
++  }
++  // Chrome pins every new install, so the file's pins go in again.
++  if (--pending_installs_ == 0) {
++    SetPins();
++  }
++  WriteStatus();
++}
++
++void ConfigApplier::SetPins() {
++  auto* extension_prefs = extensions::ExtensionPrefs::Get(profile_);
++  auto* registry = ExtensionRegistry::Get(profile_);
++  extensions::ExtensionIdList pinned;
++  for (const ExtensionEntry& entry : *config_.extensions) {
++    if (entry.pinned &&
++        FileDecides(registry->GetInstalledExtension(entry.id))) {
++      pinned.push_back(entry.id);
++    }
++  }
++  for (const extensions::ExtensionId& id :
++       extension_prefs->GetPinnedExtensions()) {
++    const extensions::Extension* extension =
++        registry->GetInstalledExtension(id);
++    if (extension && !FileDecides(extension)) {
++      pinned.push_back(id);
++    }
++  }
++  extension_prefs->SetPinnedExtensions(pinned);
++}
++
++void ConfigApplier::PurgeUBlock() {
++  scoped_refptr<const extensions::Extension> ublock =
++      extensions::ComponentLoader::Get(profile_)->CreateGidoraUBlock();
++  if (!ublock) {
++    status_.EnsureDict("extensions")->Set("ublock", "purge failed");
++    return;
++  }
++  // The steps of ExtensionRegistrar::UninstallExtension that touch data and
++  // prefs. Its own path would also delete the component's folder inside the
++  // app bundle.
++  extensions::DataDeleter::StartDeleting(
++      profile_, ublock.get(),
++      base::BindOnce(&ConfigApplier::OnUBlockPurged, GetWeakPtr(), ublock));
++  ExtensionRegistry::Get(profile_)->TriggerOnUninstalled(
++      ublock.get(), extensions::UNINSTALL_REASON_COMPONENT_REMOVED);
++  extensions::ExtensionPrefs::Get(profile_)->OnExtensionUninstalled(
++      ublock->id(), extensions::mojom::ManifestLocation::kComponent,
++      /*external_uninstall=*/false);
++}
++
++void ConfigApplier::OnUBlockPurged(
++    scoped_refptr<const extensions::Extension> ublock) {
++  profile_->GetPrefs()->SetBoolean(kUBlockDataMayExist, false);
++  status_.EnsureDict("extensions")->Set("ublock", "data deleted");
++  WriteStatus();
++}
++
+ void ConfigApplier::WriteStatus() {
+   std::optional<std::string> json = base::WriteJsonWithOptions(
+       status_, base::JSONWriter::OPTIONS_PRETTY_PRINT);
+--- a/chrome/browser/gidora/config/config_applier.h
++++ b/chrome/browser/gidora/config/config_applier.h
+@@ -5,9 +5,12 @@
+ #ifndef CHROME_BROWSER_GIDORA_CONFIG_CONFIG_APPLIER_H_
+ #define CHROME_BROWSER_GIDORA_CONFIG_CONFIG_APPLIER_H_
+ 
++#include <string>
++
+ #include "base/files/file_path.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/values.h"
+ #include "chrome/browser/gidora/config/config_file.h"
+ 
+@@ -17,8 +20,22 @@ namespace base {
+ class SequencedTaskRunner;
+ }
+ 
++namespace extensions {
++class Extension;
++}
++
++namespace user_prefs {
++class PrefRegistrySyncable;
++}
++
+ namespace gidora::config {
+ 
++// True until the data of a uBlock Origin left out by the file is deleted.
++inline constexpr char kUBlockDataMayExist[] =
++    "gidora.config.ublock_data_may_exist";
++
++void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
++
+ // Applies ~/.config/gidora/config.json to the Default profile at launch and
+ // reports the result in `<profile>/Gidora Config Status.json`.
+ class ConfigApplier {
+@@ -34,14 +51,35 @@ class ConfigApplier {
+   // service exists, so Helium reads the uBlock assets setting from the file.
+   void ApplySettings();
+ 
++  // Whether the component loader adds uBlock Origin at this launch.
++  bool ShouldLoadUBlock();
++
++  // Makes the installed extensions match the file. Runs once the extension
++  // system is ready.
++  void ApplyExtensions();
++
++  base::WeakPtr<ConfigApplier> GetWeakPtr();
++
+  private:
++  void ApplyEnabled(const ExtensionEntry& entry);
++  void Install(const ExtensionEntry& entry);
++  void OnInstalled(const ExtensionEntry& entry,
++                   bool added_disable,
++                   bool success,
++                   const std::string& error,
++                   int result);
++  void SetPins();
++  void PurgeUBlock();
++  void OnUBlockPurged(scoped_refptr<const extensions::Extension> ublock);
+   void WriteStatus();
+ 
+   raw_ptr<Profile> profile_;
+   base::FilePath status_path_;
+   Config config_;
+   base::DictValue status_;
++  int pending_installs_ = 0;
+   scoped_refptr<base::SequencedTaskRunner> status_runner_;
++  base::WeakPtrFactory<ConfigApplier> weak_factory_{this};
+ };
+ 
+ }  // namespace gidora::config
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -37,6 +37,7 @@
+ #include "chrome/browser/enterprise/util/managed_browser_utils.h"
+ #include "chrome/browser/external_protocol/external_protocol_handler.h"
+ #include "chrome/browser/first_run/first_run.h"
++#include "chrome/browser/gidora/config/config_applier.h"
+ #include "chrome/browser/gidora/control/control_prefs.h"
+ #include "chrome/browser/glic/gemini_enterprise/geic_pref_names.h"
+ #include "chrome/browser/glic/glic_pref_names.h"
+@@ -2156,6 +2157,7 @@ void RegisterProfilePrefs(user_prefs::Pr
+   web_distiller::DistilledPagePrefs::RegisterProfilePrefs(registry);
+   DownloadPrefs::RegisterProfilePrefs(registry);
+   geic::prefs::RegisterProfilePrefs(registry);
++  gidora::config::RegisterProfilePrefs(registry);
+   glic::prefs::RegisterProfilePrefs(registry);
+   glic::contextual_cueing::prefs::RegisterProfilePrefs(registry);
+   permissions::PermissionHatsTriggerHelper::RegisterProfilePrefs(registry);

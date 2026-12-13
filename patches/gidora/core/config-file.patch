@@ -1,0 +1,425 @@
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1044,6 +1044,10 @@ source_set("core") {
+     "file_select_helper.cc",
+     "font_family_cache.cc",
+     "font_family_cache.h",
++    "gidora/config/config_applier.cc",
++    "gidora/config/config_applier.h",
++    "gidora/config/config_file.cc",
++    "gidora/config/config_file.h",
+     "gidora/control/control_dispatcher.cc",
+     "gidora/control/control_dispatcher.h",
+     "gidora/control/control_prefs.cc",
+--- a/chrome/browser/extensions/chrome_extension_system.cc
++++ b/chrome/browser/extensions/chrome_extension_system.cc
+@@ -29,6 +29,7 @@
+ #include "chrome/browser/extensions/install_verifier_factory.h"
+ #include "chrome/browser/extensions/shared_module_service_factory.h"
+ #include "chrome/browser/extensions/sync/extension_sync_service.h"
++#include "chrome/browser/gidora/config/config_applier.h"
+ #include "chrome/browser/notifications/notifier_state_tracker.h"
+ #include "chrome/browser/notifications/notifier_state_tracker_factory.h"
+ #include "chrome/browser/policy/cloud/extension_install_policy_service.h"
+@@ -214,6 +215,10 @@ void ChromeExtensionSystem::Shared::Init
+ 
+ void ChromeExtensionSystem::Shared::Init(bool extensions_enabled) {
+   TRACE_EVENT0("browser,startup", "ChromeExtensionSystem::Shared::Init");
++  if (gidora::config::ConfigApplier::AppliesTo(profile_)) {
++    gidora_config_ = std::make_unique<gidora::config::ConfigApplier>(profile_);
++    gidora_config_->ApplySettings();
++  }
+   const base::CommandLine* command_line =
+       base::CommandLine::ForCurrentProcess();
+ 
+--- a/chrome/browser/extensions/chrome_extension_system.h
++++ b/chrome/browser/extensions/chrome_extension_system.h
+@@ -30,6 +30,10 @@ class SigninScreenPolicyProvider;
+ }  // namespace chromeos
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
++namespace gidora::config {
++class ConfigApplier;
++}
++
+ namespace value_store {
+ class ValueStoreFactory;
+ class ValueStoreFactoryImpl;
+@@ -133,6 +137,7 @@ class ChromeExtensionSystem : public Ext
+     // manifests. This region is shared between all extensions.
+     std::unique_ptr<UserScriptManager> user_script_manager_;
+     // ExtensionService depends on StateStore and Blocklist.
++    std::unique_ptr<gidora::config::ConfigApplier> gidora_config_;
+     std::unique_ptr<ExtensionService> extension_service_;
+     std::unique_ptr<ManagementPolicy> management_policy_;
+     std::unique_ptr<QuotaService> quota_service_;
+--- /dev/null
++++ b/chrome/browser/gidora/config/config_applier.cc
+@@ -0,0 +1,123 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/gidora/config/config_applier.h"
++
++#include <string_view>
++#include <utility>
++
++#include "base/containers/contains.h"
++#include "base/files/file_util.h"
++#include "base/json/json_writer.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "base/threading/thread_restrictions.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/tabs/tab_strip_prefs.h"
++#include "chrome/common/chrome_constants.h"
++#include "components/helium_services/pref_names.h"
++#include "components/prefs/pref_service.h"
++
++// The same one-line definition as in profile_impl.cc: thread_restrictions.h
++// lets only friend classes allow blocking, and adding a friend there would
++// rebuild most of Chromium.
++class ScopedAllowBlockingForProfile : public base::ScopedAllowBlocking {};
++
++namespace gidora::config {
++
++namespace {
++
++// Settings the file may set. Each is a toggle on chrome://settings.
++constexpr std::string_view kAllowedSettings[] = {
++    tabs::kGidoraCloseInactiveTabs,
++    tabs::kGidoraGroupBackgroundLinks,
++    tabs::kGidoraToolbarBesideTabs,
++    prefs::kHeliumUBlockAssetsEnabled,
++};
++
++void WriteFile(const base::FilePath& path, const std::string& contents) {
++  base::WriteFile(path, contents);
++}
++
++}  // namespace
++
++// static
++bool ConfigApplier::AppliesTo(Profile* profile) {
++  return profile->IsRegularProfile() &&
++         profile->GetBaseName() == base::FilePath(chrome::kInitialProfile);
++}
++
++ConfigApplier::ConfigApplier(Profile* profile)
++    : profile_(profile),
++      status_path_(profile->GetPath().Append(
++          FILE_PATH_LITERAL("Gidora Config Status.json"))),
++      status_runner_(base::ThreadPool::CreateSequencedTaskRunner(
++          {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
++           base::TaskShutdownBehavior::BLOCK_SHUTDOWN})) {}
++
++ConfigApplier::~ConfigApplier() = default;
++
++void ConfigApplier::ApplySettings() {
++  const base::FilePath path = GetConfigPath();
++  {
++    // The uBlock decision is needed on this thread before the first component
++    // extension loads, so the read can't wait for a thread pool task.
++    ScopedAllowBlockingForProfile allow_blocking;
++    config_ = ReadConfig(path);
++  }
++  status_.Set("file", path.value());
++  if (!config_.found) {
++    status_.Set("read", "no file");
++    WriteStatus();
++    return;
++  }
++  if (!config_.error.empty()) {
++    status_.Set("read", config_.error);
++    WriteStatus();
++    return;
++  }
++  status_.Set("read", "ok");
++
++  PrefService* prefs = profile_->GetPrefs();
++  base::ListValue applied;
++  base::DictValue skipped;
++  for (const auto [key, value] : config_.settings) {
++    const PrefService::Preference* pref = prefs->FindPreference(key);
++    const char* reason = nullptr;
++    if (!base::Contains(kAllowedSettings, key)) {
++      reason = "not allowed";
++    } else if (!pref) {
++      reason = "not registered";
++    } else if (pref->GetType() != value.type()) {
++      // PrefService::Set on a type mismatch is NOTREACHED, which would crash
++      // the browser at every launch until the file is fixed.
++      reason = "wrong type";
++    } else if (!pref->IsUserModifiable()) {
++      reason = "managed";
++    }
++    if (reason) {
++      skipped.Set(key, reason);
++      continue;
++    }
++    prefs->Set(key, value);
++    applied.Append(key);
++  }
++  base::DictValue settings;
++  settings.Set("applied", std::move(applied));
++  settings.Set("skipped", std::move(skipped));
++  status_.Set("settings", std::move(settings));
++  WriteStatus();
++}
++
++void ConfigApplier::WriteStatus() {
++  std::optional<std::string> json = base::WriteJsonWithOptions(
++      status_, base::JSONWriter::OPTIONS_PRETTY_PRINT);
++  if (!json) {
++    return;
++  }
++  status_runner_->PostTask(
++      FROM_HERE, base::BindOnce(&WriteFile, status_path_, std::move(*json)));
++}
++
++}  // namespace gidora::config
+--- /dev/null
++++ b/chrome/browser/gidora/config/config_applier.h
+@@ -0,0 +1,49 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_GIDORA_CONFIG_CONFIG_APPLIER_H_
++#define CHROME_BROWSER_GIDORA_CONFIG_CONFIG_APPLIER_H_
++
++#include "base/files/file_path.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/values.h"
++#include "chrome/browser/gidora/config/config_file.h"
++
++class Profile;
++
++namespace base {
++class SequencedTaskRunner;
++}
++
++namespace gidora::config {
++
++// Applies ~/.config/gidora/config.json to the Default profile at launch and
++// reports the result in `<profile>/Gidora Config Status.json`.
++class ConfigApplier {
++ public:
++  static bool AppliesTo(Profile* profile);
++
++  explicit ConfigApplier(Profile* profile);
++  ConfigApplier(const ConfigApplier&) = delete;
++  ConfigApplier& operator=(const ConfigApplier&) = delete;
++  ~ConfigApplier();
++
++  // Reads the file and applies its settings. Runs before the extension
++  // service exists, so Helium reads the uBlock assets setting from the file.
++  void ApplySettings();
++
++ private:
++  void WriteStatus();
++
++  raw_ptr<Profile> profile_;
++  base::FilePath status_path_;
++  Config config_;
++  base::DictValue status_;
++  scoped_refptr<base::SequencedTaskRunner> status_runner_;
++};
++
++}  // namespace gidora::config
++
++#endif  // CHROME_BROWSER_GIDORA_CONFIG_CONFIG_APPLIER_H_
+--- /dev/null
++++ b/chrome/browser/gidora/config/config_file.cc
+@@ -0,0 +1,139 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/gidora/config/config_file.h"
++
++#include <set>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/files/file_util.h"
++#include "base/json/json_reader.h"
++#include "base/strings/string_util.h"
++#include "chrome/common/chrome_switches.h"
++#include "components/crx_file/id_util.h"
++
++namespace gidora::config {
++
++namespace {
++
++constexpr int kVersion = 1;
++constexpr size_t kMaxFileSize = 1024 * 1024;
++
++std::optional<ExtensionEntry> ParseEntry(const base::Value& value,
++                                         std::string* error) {
++  const base::DictValue* dict = value.GetIfDict();
++  if (!dict) {
++    *error = "an entry is not an object";
++    return std::nullopt;
++  }
++  ExtensionEntry entry;
++  for (const auto [key, field] : *dict) {
++    if (key == "id" && field.is_string()) {
++      entry.id = field.GetString();
++    } else if (key == "enabled" && field.is_bool()) {
++      entry.enabled = field.GetBool();
++    } else if (key == "pinned" && field.is_bool()) {
++      entry.pinned = field.GetBool();
++    } else {
++      *error = "an entry has a bad field: " + key;
++      return std::nullopt;
++    }
++  }
++  // IdIsValid also takes upper case, which Chrome never stores, so such an id
++  // would match nothing and its extension would be uninstalled.
++  if (!crx_file::id_util::IdIsValid(entry.id) ||
++      entry.id != base::ToLowerASCII(entry.id)) {
++    *error = "an entry has no valid id";
++    return std::nullopt;
++  }
++  return entry;
++}
++
++std::optional<std::vector<ExtensionEntry>> ParseExtensions(
++    const base::DictValue& root,
++    std::string* error) {
++  const base::Value* value = root.Find("extensions");
++  if (!value) {
++    *error = "no extensions list";
++    return std::nullopt;
++  }
++  const base::ListValue* list = value->GetIfList();
++  if (!list || list->empty()) {
++    *error = "extensions is not a non-empty list";
++    return std::nullopt;
++  }
++  std::vector<ExtensionEntry> entries;
++  std::set<std::string> ids;
++  for (const base::Value& item : *list) {
++    std::optional<ExtensionEntry> entry = ParseEntry(item, error);
++    if (!entry) {
++      return std::nullopt;
++    }
++    if (!ids.insert(entry->id).second) {
++      *error = "duplicate id " + entry->id;
++      return std::nullopt;
++    }
++    entries.push_back(std::move(*entry));
++  }
++  return entries;
++}
++
++}  // namespace
++
++Config::Config() = default;
++Config::Config(Config&&) = default;
++Config& Config::operator=(Config&&) = default;
++Config::~Config() = default;
++
++base::FilePath GetConfigPath() {
++  const base::CommandLine* command_line =
++      base::CommandLine::ForCurrentProcess();
++  if (command_line->HasSwitch(switches::kUserDataDir)) {
++    return command_line->GetSwitchValuePath(switches::kUserDataDir)
++        .Append(FILE_PATH_LITERAL("config"))
++        .Append(FILE_PATH_LITERAL("config.json"));
++  }
++  return base::GetHomeDir()
++      .Append(FILE_PATH_LITERAL(".config"))
++      .Append(FILE_PATH_LITERAL("gidora"))
++      .Append(FILE_PATH_LITERAL("config.json"));
++}
++
++Config ReadConfig(const base::FilePath& path) {
++  Config config;
++  base::File::Info info;
++  if (!base::GetFileInfo(path, &info)) {
++    return config;
++  }
++  config.found = true;
++
++  std::string contents;
++  if (info.is_directory ||
++      !base::ReadFileToStringWithMaxSize(path, &contents, kMaxFileSize)) {
++    config.error = "can't read the file, or it is over 1 MiB";
++    return config;
++  }
++  std::optional<base::DictValue> root =
++      base::JSONReader::ReadDict(contents, base::JSON_PARSE_RFC);
++  if (!root) {
++    config.error = "the file is not a JSON object";
++    return config;
++  }
++  if (root->FindInt("version") != kVersion) {
++    config.error = "version is not 1";
++    return config;
++  }
++  if (const base::Value* settings = root->Find("settings")) {
++    if (!settings->is_dict()) {
++      config.error = "settings is not an object";
++      return config;
++    }
++    config.settings = settings->GetDict().Clone();
++  }
++  config.extensions = ParseExtensions(*root, &config.extensions_error);
++  return config;
++}
++
++}  // namespace gidora::config
+--- /dev/null
++++ b/chrome/browser/gidora/config/config_file.h
+@@ -0,0 +1,47 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_GIDORA_CONFIG_CONFIG_FILE_H_
++#define CHROME_BROWSER_GIDORA_CONFIG_CONFIG_FILE_H_
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/values.h"
++
++namespace gidora::config {
++
++struct ExtensionEntry {
++  std::string id;
++  bool enabled = true;
++  bool pinned = false;
++};
++
++struct Config {
++  Config();
++  Config(Config&&);
++  Config& operator=(Config&&);
++  ~Config();
++
++  bool found = false;
++  // Set when the file can't be used at all. Nothing in it applies then.
++  std::string error;
++  base::DictValue settings;
++  // Empty when the extension list can't be used; `extensions_error` says why.
++  std::optional<std::vector<ExtensionEntry>> extensions;
++  std::string extensions_error;
++};
++
++// `<user data dir>/config/config.json` when the browser runs with
++// --user-data-dir, so a test profile never reads the user's own file.
++base::FilePath GetConfigPath();
++
++// Blocks on file I/O.
++Config ReadConfig(const base::FilePath& path);
++
++}  // namespace gidora::config
++
++#endif  // CHROME_BROWSER_GIDORA_CONFIG_CONFIG_FILE_H_
