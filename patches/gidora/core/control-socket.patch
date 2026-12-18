@@ -1,6 +1,6 @@
 --- a/chrome/browser/BUILD.gn
 +++ b/chrome/browser/BUILD.gn
-@@ -1044,6 +1044,18 @@ source_set("core") {
+@@ -1045,6 +1045,18 @@ source_set("core") {
      "file_select_helper.cc",
      "font_family_cache.cc",
      "font_family_cache.h",
@@ -1673,7 +1673,7 @@
 +#endif  // CHROME_BROWSER_GIDORA_CONTROL_PAGE_SESSION_H_
 --- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
 +++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
-@@ -21,6 +21,7 @@
+@@ -22,6 +22,7 @@
  #include "chrome/browser/extensions/api/settings_private/generated_prefs.h"
  #include "chrome/browser/extensions/api/settings_private/generated_prefs_factory.h"
  #include "chrome/browser/extensions/settings_api_helpers.h"
@@ -1681,7 +1681,7 @@
  #include "chrome/browser/glic/glic_pref_names.h"
  #include "chrome/browser/metrics/profile_pref_names.h"
  #include "chrome/browser/nearby_sharing/common/nearby_share_prefs.h"
-@@ -226,6 +227,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+@@ -227,6 +228,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
    (*s_allowlist)[::prefs::kHeliumLayout] = settings_api::PrefType::kNumber;
    (*s_allowlist)[::prefs::kHeliumVerticalRightAligned] =
        settings_api::PrefType::kBoolean;

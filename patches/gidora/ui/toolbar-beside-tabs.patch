@@ -1,6 +1,6 @@
 --- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
 +++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
-@@ -328,6 +328,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+@@ -329,6 +329,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
    (*s_allowlist)[::prefs::kTabCyclingMRU] = settings_api::PrefType::kBoolean;
    (*s_allowlist)[::tabs::kGidoraGroupBackgroundLinks] =
        settings_api::PrefType::kBoolean;
@@ -57,7 +57,7 @@
  #include "ui/gfx/geometry/insets.h"
  #include "ui/gfx/geometry/outsets.h"
  #include "ui/gfx/geometry/rect.h"
-@@ -887,7 +888,10 @@ int BrowserViewTabbedLayoutImpl::GetColl
+@@ -880,7 +881,10 @@ int BrowserViewTabbedLayoutImpl::GetColl
    const auto& params = layout_data_->revised_params;
  
    if (delegate().IsToolbarVisible()) {
@@ -69,7 +69,7 @@
    }
  
    const auto& exclusion_area = delegate().IsVerticalTabStripRightAligned()
-@@ -898,6 +902,13 @@ int BrowserViewTabbedLayoutImpl::GetColl
+@@ -891,6 +895,13 @@ int BrowserViewTabbedLayoutImpl::GetColl
               : base::ClampCeil(exclusion_area.ContentWithPadding().height());
  }
  
@@ -83,7 +83,7 @@
  gfx::Size BrowserViewTabbedLayoutImpl::GetMinimumSize(
      const views::View* host) const {
    auto params = delegate().GetBrowserLayoutParams(/*use_browser_bounds=*/true);
-@@ -1156,6 +1167,9 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+@@ -1149,6 +1160,9 @@ BrowserViewTabbedLayoutImpl::CalculatePr
                  0.0f);
    }
  
@@ -93,7 +93,7 @@
    // When the tabstrip isn't at the top or in constrained widths, the top
    // container is laid out before all side panels.
    if (horizontal_layout.force_top_container_to_top &&
-@@ -1163,11 +1177,24 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+@@ -1156,11 +1170,24 @@ BrowserViewTabbedLayoutImpl::CalculatePr
      auto& top_container_layout =
          layout.AddChild(views().top_container, gfx::Rect());
  
@@ -120,7 +120,7 @@
      auto top_container_params =
          parent_params.InLocalCoordinates(parent_params.visual_client_area);
  
-@@ -1177,7 +1204,7 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+@@ -1170,7 +1197,7 @@ BrowserViewTabbedLayoutImpl::CalculatePr
          top_container_local_bounds, parent_params);
  
      if (layout_data_->tab_strip_type == TabStripType::kVertical &&
@@ -129,7 +129,7 @@
        auto& top_container_children = top_container_layout.children;
        auto bookmarks_child = top_container_children.find(views().bookmark_bar);
        if (bookmarks_child != top_container_children.end() &&
-@@ -1222,6 +1249,9 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+@@ -1215,6 +1242,9 @@ BrowserViewTabbedLayoutImpl::CalculatePr
      }
  
      params.SetTop(top_container_layout.bounds.bottom());
@@ -139,7 +139,7 @@
  
      if (zen.enabled) {
        AdjustTopContainerForZenMode(top_container_layout, params,
-@@ -1485,6 +1515,9 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+@@ -1478,6 +1508,9 @@ BrowserViewTabbedLayoutImpl::CalculatePr
  
    views().multi_contents_view->SetAttachedSideChromeVisibility(
        leading_side_chrome_attached, trailing_side_chrome_attached);
@@ -149,7 +149,7 @@
  
    // Update the multi-contents view about if we will be animating content
    // bounds. This is to make optimizations during animations e.g. avoid
-@@ -1775,6 +1808,38 @@ void BrowserViewTabbedLayoutImpl::Config
+@@ -1768,6 +1801,38 @@ void BrowserViewTabbedLayoutImpl::Config
      const BrowserLayoutParams& params,
      CustomCornersBackground* background) {
    CHECK(layout_data_);
@@ -186,9 +186,9 @@
 +  }
 +
    const bool frame_has_top_border = views().browser_view->bounds().y() > 0;
-   const bool zen_mode = delegate().IsZenModeEnabledForLayout();
-   const bool zen_hiding =
-@@ -1822,7 +1887,6 @@ void BrowserViewTabbedLayoutImpl::Config
+   const ZenModeState zen = delegate().GetZenModeState();
+   const bool zen_hiding = zen.enabled && zen.top_chrome_ratio < 1.0f;
+@@ -1814,7 +1879,6 @@ void BrowserViewTabbedLayoutImpl::Config
    } else {
      background->SetPrimaryColor(CustomCornersBackground::ToolbarTheme());
    }
@@ -198,7 +198,7 @@
  void BrowserViewTabbedLayoutImpl::OnLayoutParamsChanged(
 --- a/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate.h
 +++ b/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate.h
-@@ -5,9 +5,12 @@
+@@ -5,10 +5,13 @@
  #ifndef CHROME_BROWSER_UI_VIEWS_FRAME_LAYOUT_BROWSER_VIEW_LAYOUT_DELEGATE_H_
  #define CHROME_BROWSER_UI_VIEWS_FRAME_LAYOUT_BROWSER_VIEW_LAYOUT_DELEGATE_H_
  
@@ -207,11 +207,12 @@
  #include "base/callback_list.h"
  #include "base/functional/callback_forward.h"
  #include "chrome/browser/ui/views/frame/layout/browser_view_layout_params.h"
+ #include "chrome/browser/ui/views/helium/zen_mode_state.h"
 +#include "third_party/skia/include/core/SkColor.h"
  #include "ui/gfx/native_ui_types.h"
  #include "ui/views/layout/layout_types.h"
  
-@@ -41,6 +44,8 @@ class BrowserViewLayoutDelegate {
+@@ -42,6 +45,8 @@ class BrowserViewLayoutDelegate {
    virtual TabStripType GetTabStripType() const = 0;
    virtual bool IsVerticalTabStripCollapsed() const = 0;
    virtual bool IsVerticalTabStripRightAligned() const = 0;
@@ -298,7 +299,7 @@
      *titlebar_height = 0;
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -184,6 +184,8 @@
+@@ -182,6 +182,8 @@
  #include "chrome/browser/ui/views/frame/multi_contents_view.h"
  #include "chrome/browser/ui/views/frame/multi_contents_view_delegate.h"
  #include "chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.h"
@@ -307,14 +308,14 @@
  #include "chrome/browser/ui/views/frame/safe_invoke/safe_invoke.h"
  #include "chrome/browser/ui/views/frame/scrim_view.h"
  #include "chrome/browser/ui/views/frame/shadow_overlay_view.h"
-@@ -1651,6 +1653,60 @@ bool BrowserView::IsVerticalTabStripRigh
+@@ -1613,6 +1615,60 @@ bool BrowserView::IsVerticalTabStripRigh
    return controller && controller->IsTabStripRightAligned();
  }
  
 +bool BrowserView::IsToolbarBesideVerticalTabStrip() const {
 +  // Zen mode slides the toolbar and the tab strip, and keeps the Helium
 +  // geometry.
-+  return ShouldDrawVerticalTabStrip() && !IsZenModeEnabledForLayout() &&
++  return ShouldDrawVerticalTabStrip() && !zen_mode().IsEnabled() &&
 +         GetProfile()->GetPrefs()->GetBoolean(tabs::kGidoraToolbarBesideTabs);
 +}
 +
@@ -368,7 +369,7 @@
  bool BrowserView::ShouldDrawWebAppFrameToolbar() const {
    return !IsUnframedModeEnabled() &&
           GetFrameView()->ShouldShowWebAppFrameToolbar();
-@@ -2882,6 +2938,8 @@ void BrowserView::OnActiveTabChanged(con
+@@ -2341,6 +2397,8 @@ void BrowserView::OnActiveTabChanged(con
    UpdateTitleBar();
  
    CHECK_DEREF(TranslateController::From(browser_.get())).CloseBubble();
@@ -377,7 +378,7 @@
  }
  
  void BrowserView::OnTabDetached(content::WebContents* contents,
-@@ -3791,6 +3849,14 @@ void BrowserView::OnWidgetWindowModalVis
+@@ -3254,6 +3312,14 @@ void BrowserView::OnWidgetWindowModalVis
  #endif
  }
  
@@ -392,7 +393,7 @@
  void BrowserView::TitleWasSet(content::NavigationEntry* entry) {
    UpdateAccessibleNameForRootView();
  }
-@@ -3802,6 +3868,8 @@ void BrowserView::DidFinishNavigation(
+@@ -3265,6 +3331,8 @@ void BrowserView::DidFinishNavigation(
      return;
    }
  
@@ -411,7 +412,7 @@
  #include "ui/base/accelerators/accelerator.h"
  #include "ui/base/identifier/typed_identifier.h"
  #include "ui/base/metadata/metadata_header_macros.h"
-@@ -97,6 +98,7 @@ class InfoBarContainerView;
+@@ -93,6 +94,7 @@ class InfoBarContainerView;
  class LocationBarView;
  class MultiContentsView;
  class OrganizerTrayView;
@@ -419,7 +420,7 @@
  class ScrimView;
  class SidePanel;
  class SidePanelAnimationContentView;
-@@ -371,6 +373,15 @@ class BrowserView : public BrowserWindow
+@@ -359,6 +361,15 @@ class BrowserView : public BrowserWindow
    // Returns whether vertical tabs are aligned to the right edge.
    bool IsVerticalTabStripRightAligned() const;
  
@@ -435,7 +436,7 @@
    // Returns whether the webapp frame toolbar should be drawn.
    bool ShouldDrawWebAppFrameToolbar() const;
  
-@@ -759,6 +770,15 @@ class BrowserView : public BrowserWindow
+@@ -739,6 +750,15 @@ class BrowserView : public BrowserWindow
  
    // content::WebContentsObserver:
    void TitleWasSet(content::NavigationEntry* entry) override;
@@ -816,32 +817,24 @@
  #if BUILDFLAG(IS_CHROMEOS)
 --- a/chrome/browser/ui/views/frame/BUILD.gn
 +++ b/chrome/browser/ui/views/frame/BUILD.gn
-@@ -711,7 +711,10 @@ source_set("windows_icon_painter") {
- # into the browser view can depend on it without depending on :ui, which would
- # be circular for the many targets that :ui itself depends on.
- source_set("browser_view_header") {
--  public = [ "browser_view.h" ]
-+  public = [
-+    "browser_view.h",
+@@ -714,6 +714,7 @@ source_set("browser_view_header") {
+   public = [
+     "../helium/zen_mode_controller.h",
+     "browser_view.h",
 +    "page_toolbar_ink.h",
-+  ]
+   ]
    public_deps = [
      ":app_menu_button_observer",
-     ":browser_view_layout_params",
-@@ -756,7 +759,11 @@ source_set("browser_view_header") {
- }
- 
- source_set("browser_view") {
--  sources = [ "browser_view.cc" ]
-+  sources = [
-+    "browser_view.cc",
+@@ -762,6 +763,8 @@ source_set("browser_view") {
+   sources = [
+     "../helium/zen_mode_controller.cc",
+     "browser_view.cc",
 +    "page_top_color_sampler.cc",
 +    "page_top_color_sampler.h",
-+  ]
+   ]
    public_deps = [ ":browser_view_header" ]
    deps = [
-     ":app_menu_button",
-@@ -963,6 +970,7 @@ source_set("browser_view") {
+@@ -970,6 +973,7 @@ source_set("browser_view") {
      "//components/user_education/common:features",
      "//components/user_education/views",
      "//components/version_info:channel",
@@ -849,7 +842,7 @@
      "//components/web_modal",
      "//content/public/browser",
      "//content/public/common",
-@@ -1943,6 +1951,7 @@ if (is_mac) {
+@@ -1954,6 +1958,7 @@ if (is_mac) {
      public_deps = [
        ":browser_frame_view",
        "//base",
@@ -857,7 +850,7 @@
        "//chrome/browser/web_applications",
        "//components/prefs",
        "//ui/gfx/geometry",
-@@ -1971,6 +1980,7 @@ if (is_mac) {
+@@ -1982,6 +1987,7 @@ if (is_mac) {
        "//chrome/browser/ui/exclusive_access",
        "//chrome/browser/ui/immersive:immersive_mode_controller",
        "//chrome/browser/ui/tabs",
@@ -1597,7 +1590,7 @@
  }
  
  bool BrowserFrameViewMac::ShouldUseHeliumFullscreenWindowControls() const {
-@@ -628,6 +694,7 @@ void BrowserFrameViewMac::Layout(PassKey
+@@ -629,6 +695,7 @@ void BrowserFrameViewMac::Layout(PassKey
      LayoutWindowControlsOverlay();
    }
    LayoutSuperclass<BrowserFrameView>(this);

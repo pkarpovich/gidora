@@ -1,13 +1,13 @@
 --- a/chrome/browser/resources/settings/BUILD.gn
 +++ b/chrome/browser/resources/settings/BUILD.gn
-@@ -52,6 +52,7 @@ build_webui("build") {
+@@ -17,6 +17,7 @@ build_webui("build") {
    # -----------------web_component_files start ---------------------------------
    web_component_files = [
      "appearance_page/appearance_behavior_page.ts",
 +    "gidora_page/gidora_page.ts",
+     "people_page/containers_page.ts",
      "privacy_page/noise_page.ts",
      "privacy_page/privacy_page_index.ts",
-     "privacy_page/services_page.ts",
 --- /dev/null
 +++ b/chrome/browser/resources/settings/gidora_page/gidora_page.html
 @@ -0,0 +1,8 @@

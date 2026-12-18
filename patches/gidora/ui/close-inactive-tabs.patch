@@ -1,6 +1,6 @@
 --- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
 +++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
-@@ -330,6 +330,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+@@ -331,6 +331,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
        settings_api::PrefType::kBoolean;
    (*s_allowlist)[::tabs::kGidoraToolbarBesideTabs] =
        settings_api::PrefType::kBoolean;
@@ -70,7 +70,7 @@
        initial_webui_window_metrics_manager_;
 --- a/chrome/browser/ui/tabs/BUILD.gn
 +++ b/chrome/browser/ui/tabs/BUILD.gn
-@@ -443,6 +443,7 @@ if (!is_android) {
+@@ -444,6 +444,7 @@ if (!is_android) {
        "helium_pins_util.h",
        "horizontal_tab_strip_metrics.h",
        "hover_tab_selector.h",
@@ -78,7 +78,7 @@
        "new_tab_grouping_user_data.h",
        "pinned_tab_codec.h",
        "pinned_tab_service.h",
-@@ -520,6 +521,7 @@ if (!is_android) {
+@@ -521,6 +522,7 @@ if (!is_android) {
        "helium_pins_util.cc",
        "horizontal_tab_strip_metrics.cc",
        "hover_tab_selector.cc",

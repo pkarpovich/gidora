@@ -1,6 +1,6 @@
 --- a/chrome/browser/BUILD.gn
 +++ b/chrome/browser/BUILD.gn
-@@ -1044,6 +1044,10 @@ source_set("core") {
+@@ -1045,6 +1045,10 @@ source_set("core") {
      "file_select_helper.cc",
      "font_family_cache.cc",
      "font_family_cache.h",
