@@ -133,8 +133,8 @@
  // Settings the file may set. Each is a toggle on chrome://settings.
  constexpr std::string_view kAllowedSettings[] = {
      tabs::kGidoraCloseInactiveTabs,
-@@ -36,12 +57,70 @@ constexpr std::string_view kAllowedSetti
-     prefs::kHeliumUBlockAssetsEnabled,
+@@ -40,12 +61,70 @@ constexpr std::string_view kAllowedSetti
+     prefs::kHeliumWebPushEnabled,
  };
  
 +// The importer's silent Web Store install, which keeps FROM_WEBSTORE, the
@@ -204,7 +204,7 @@
  // static
  bool ConfigApplier::AppliesTo(Profile* profile) {
    return profile->IsRegularProfile() &&
-@@ -58,6 +137,10 @@ ConfigApplier::ConfigApplier(Profile* pr
+@@ -62,6 +141,10 @@ ConfigApplier::ConfigApplier(Profile* pr
  
  ConfigApplier::~ConfigApplier() = default;
  
@@ -215,7 +215,7 @@
  void ConfigApplier::ApplySettings() {
    const base::FilePath path = GetConfigPath();
    {
-@@ -85,7 +168,7 @@ void ConfigApplier::ApplySettings() {
+@@ -89,7 +172,7 @@ void ConfigApplier::ApplySettings() {
    for (const auto [key, value] : config_.settings) {
      const PrefService::Preference* pref = prefs->FindPreference(key);
      const char* reason = nullptr;
@@ -224,7 +224,7 @@
        reason = "not allowed";
      } else if (!pref) {
        reason = "not registered";
-@@ -110,6 +193,228 @@ void ConfigApplier::ApplySettings() {
+@@ -114,6 +197,228 @@ void ConfigApplier::ApplySettings() {
    WriteStatus();
  }
  
