@@ -55,7 +55,7 @@
      std::unique_ptr<QuotaService> quota_service_;
 --- /dev/null
 +++ b/chrome/browser/gidora/config/config_applier.cc
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,127 @@
 +// Copyright 2026 The Gidora Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -91,7 +91,11 @@
 +    tabs::kGidoraCloseInactiveTabs,
 +    tabs::kGidoraGroupBackgroundLinks,
 +    tabs::kGidoraToolbarBesideTabs,
++    prefs::kHeliumBangsEnabled,
++    prefs::kHeliumUpdateFetchingEnabled,
 +    prefs::kHeliumUBlockAssetsEnabled,
++    prefs::kHeliumConnectivityCheckEnabled,
++    prefs::kHeliumWebPushEnabled,
 +};
 +
 +void WriteFile(const base::FilePath& path, const std::string& contents) {

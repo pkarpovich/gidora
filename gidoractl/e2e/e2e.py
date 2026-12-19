@@ -480,15 +480,18 @@ def config_cases(fixture):
               status.get('read') == 'no file' and pref(preferences, 'gidora.tabs.close_inactive_tabs') is None, status)
 
         settings = {'gidora.tabs.close_inactive_tabs': True,
+                    'helium.services.bangs': False,
                     'gidora.tabs.group_background_links': 'yes',
                     'browser.show_home_button': True}
         listed = [{'id': UBLOCK, 'pinned': True}]
         reconciled = lambda status: 'reconcile' in status.get('extensions', {})
         preferences, status = launch_with_config(fixture, profile, {'version': 1, 'settings': settings,
                                                                     'extensions': listed}, until=reconciled)
-        check('config: an allowed setting applies',
+        check('config: allowed Gidora and Helium settings apply',
               pref(preferences, 'gidora.tabs.close_inactive_tabs') is True
-              and pref(status, 'settings.applied') == ['gidora.tabs.close_inactive_tabs'], status)
+              and pref(preferences, 'helium.services.bangs') is False
+              and pref(status, 'settings.applied') == ['gidora.tabs.close_inactive_tabs', 'helium.services.bangs'],
+              status)
         check('config: a wrong type and a key off the list are skipped',
               pref(status, 'settings.skipped') == {'gidora.tabs.group_background_links': 'wrong type',
                                                    'browser.show_home_button': 'not allowed'}
