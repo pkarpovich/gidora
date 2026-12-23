@@ -32,13 +32,14 @@ When working on the code, `mise run ctl-install` builds the client from this che
 | `gidoractl tab new <url>` | Opens a tab in the background and waits for the page to load | the id of the new tab |
 | `gidoractl tab go <url>` | Navigates a tab and waits for the page to load | the URL the tab ended on |
 | `gidoractl tab close` | Closes a tab | nothing |
-| `gidoractl tab text` | Reads the visible text of the page | the text |
+| `gidoractl tab text` | Reads the visible text of the page, or of the first element that matches `--selector <css>` | the text |
 | `gidoractl tab html` | Reads the HTML of the page | the HTML |
 | `gidoractl tab eval <js>` | Runs a script in the page and waits for a promise | the value as one line of JSON |
 | `gidoractl tab shot` | Takes a PNG screenshot of the viewport | the path of the file |
 | `gidoractl tab click <selector>` | Scrolls the first matching element into view and clicks its centre | nothing |
 | `gidoractl tab click --at <x>,<y>` | Clicks a point of the viewport | nothing |
 | `gidoractl tab type <text>` | Inserts text into the focused element | nothing |
+| `gidoractl tab press <key>` | Presses a key in the focused element: `Enter`, `Escape`, `Tab`, `Space`, `Backspace`, `Delete`, the arrow keys (`ArrowUp` and so on), `Home`, `End`, `PageUp` or `PageDown` | nothing |
 
 Every `tab` command except `list` and `new` takes `--tab <id>`. Without it the command acts on the active tab of the most recently used window, which is the tab the user is looking at.
 
@@ -55,10 +56,12 @@ gidoractl tab close --tab "$tab"
 - `tab new` never activates the new tab, its window or the application. The user keeps working in their own tab.
 - A tab opened by `tab new` behaves like a visible, focused page for as long as it lives, so pages that render on animation frames keep working in the background. Other tabs are not changed.
 - `tab new` and `tab go` accept only `http` and `https` URLs. They answer when the page stops loading, or after 30 seconds. Add `--json` to see the `loading` flag.
+- `tab new` and `tab go` take `--wait-for <css>`. They then answer when an element of the new page matches the selector, even while the page still loads. After 30 seconds without a match they print the id or the URL as usual, report the timeout on stderr and exit with 1. With `--json` the `found` flag tells the two apart.
+- A tab opened by `tab new` has a purple outline in the tab strip until it is closed.
 - Page commands work only on pages loaded over `http` or `https`. Browser pages such as `chrome://settings` are refused.
 - Incognito windows are invisible to the socket.
 - A page command that does not finish in 30 seconds fails with `timed out after 30 s`.
-- `tab type` inserts text. It does not press keys such as Enter. Submit a form with `tab click` or with `tab eval`.
+- `tab type` inserts text and presses no keys. Submit a form with `tab press Enter`. `tab press` does not wait for what the key starts.
 - If a site shows a human check, open the tab yourself, solve it, and let the caller continue. The tab is an ordinary tab.
 
 ## Pipes and scripts
@@ -88,7 +91,7 @@ One connection carries one request line and one response line:
 {"ok":true,"result":{"value":"Example Domain"}}
 ```
 
-A failure is `{"ok":false,"error":"<message>"}`. A request may be up to 1 MiB. The browser waits 5 seconds for the request line. Command names on the wire are `version`, `tab.list`, `tab.new`, `tab.go`, `tab.close`, `tab.text`, `tab.html`, `tab.eval`, `tab.shot`, `tab.click` and `tab.type`.
+A failure is `{"ok":false,"error":"<message>"}`. A request may be up to 1 MiB. The browser waits 5 seconds for the request line. Command names on the wire are `version`, `tab.list`, `tab.new`, `tab.go`, `tab.close`, `tab.text`, `tab.html`, `tab.eval`, `tab.shot`, `tab.click`, `tab.type` and `tab.press`.
 
 ## Socket path
 

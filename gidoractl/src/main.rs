@@ -60,11 +60,19 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::from(FAILURE));
         }
     };
-    let Output { stdout, file } = output::render(&command, &result, &environment()?)?;
+    let Output {
+        stdout,
+        file,
+        failure,
+    } = output::render(&command, &result, &environment()?)?;
     if let Some(FileOutput { path, bytes }) = file {
         std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
     }
     print(&stdout)?;
+    if let Some(failure) = failure {
+        eprintln!("gidoractl: {failure}");
+        return Ok(ExitCode::from(FAILURE));
+    }
     Ok(ExitCode::SUCCESS)
 }
 

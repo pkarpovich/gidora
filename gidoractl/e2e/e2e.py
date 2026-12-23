@@ -332,6 +332,88 @@ def page_cases(browser, fixture):
           [row['id'] for row in listed if row['active']] == [first], listed)
 
 
+def wait_cases(browser, fixture):
+    present = 'document.getElementById("late") !== null'
+    result = browser.ctl('tab', 'new', '--wait-for', '#late', fixture.url + '?late=new')
+    agent = text(result).strip()
+    on_agent = ['--tab', agent]
+    there = text(browser.ctl('tab', 'eval', *on_agent, present))
+    check('tab new --wait-for answers when the element is there',
+          result.returncode == 0 and agent.isdigit() and there == 'true\n', error(result) + there)
+
+    result = browser.ctl('tab', 'go', *on_agent, '--wait-for', '#late', fixture.url + '?late=go')
+    there = text(browser.ctl('tab', 'eval', *on_agent, present))
+    check('tab go --wait-for waits on the new page, not on the old one',
+          result.returncode == 0 and text(result) == fixture.url + '?late=go\n' and there == 'true\n',
+          text(result) + error(result) + there)
+
+    result = browser.ctl('tab', 'text', *on_agent, '--selector', '#late')
+    check('tab text --selector returns only that element', text(result) == 'Late content\n',
+          text(result) + error(result))
+    result = browser.ctl('tab', 'text', *on_agent, '--selector', '#missing')
+    check('tab text names a selector without a match',
+          result.returncode == 1 and 'selector not found: #missing' in error(result), error(result))
+    result = browser.ctl('tab', 'text', *on_agent, '--selector', '##')
+    check('tab text with an invalid selector is a script error',
+          result.returncode == 1 and 'script error' in error(result), error(result))
+
+    result = browser.ctl('tab', 'go', *on_agent, '--wait-for', '##', fixture.url)
+    check('an invalid --wait-for selector fails at once and names the tab',
+          result.returncode == 1 and f'tab {agent}: script error' in error(result), error(result))
+    result = browser.ctl('tab', 'go', *on_agent, '--wait-for', '#missing', fixture.url)
+    check('a --wait-for without a match still prints the url and fails after 30 s',
+          result.returncode == 1 and text(result) == fixture.url + '\n'
+          and 'waiting for: #missing' in error(result), text(result) + error(result))
+    for command, key in (('tab.go', 'wait_for'), ('tab.text', 'selector')):
+        reply = browser.reply({'cmd': command, 'args': {'tab': int(agent), 'url': fixture.url, key: 5}})
+        check(f'{command} with a {key} that is not a string is an invalid request',
+              reply['ok'] is False and reply['error'].startswith('invalid request'), reply)
+    browser.ctl('tab', 'close', *on_agent)
+
+
+def press_cases(browser, fixture):
+    agent = text(browser.ctl('tab', 'new', fixture.url + '?press')).strip()
+    on_agent = ['--tab', agent]
+
+    def value(script):
+        return text(browser.ctl('tab', 'eval', *on_agent, '-r', script)).strip()
+
+    def press(key):
+        return browser.ctl('tab', 'press', *on_agent, key)
+
+    browser.ctl('tab', 'click', *on_agent, '#search')
+    browser.ctl('tab', 'type', *on_agent, 'abc')
+    press('ArrowLeft')
+    press('Backspace')
+    check('ArrowLeft moves the caret and Backspace deletes', value('search.value') == 'ac', value('search.value'))
+    press('Delete')
+    check('Delete removes the character after the caret', value('search.value') == 'a', value('search.value'))
+    press('Space')
+    check('Space types a space', value('JSON.stringify(search.value)') == '"a "', value('search.value'))
+    result = press('Enter')
+    check('Enter submits the form and prints nothing',
+          result.returncode == 0 and text(result) == '' and value('document.title') == 'submitted',
+          error(result) + value('document.title'))
+    press('Tab')
+    check('Tab moves the focus to the next field', value('document.activeElement.id') == 'next',
+          value('document.activeElement.id'))
+    browser.ctl('tab', 'eval', *on_agent,
+                "document.addEventListener('keydown', e => document.title = `${e.key} ${e.code} ${e.isTrusted}`)")
+    press('Escape')
+    check('Escape reaches the page as a trusted key', value('document.title') == 'Escape Escape true',
+          value('document.title'))
+    browser.ctl('tab', 'eval', *on_agent, 'document.activeElement.blur()')
+    press('End')
+    bottom = value('new Promise(r => { const t = setInterval(() => scrollY > 1000 && (clearInterval(t), r(true)), 100); '
+                   'setTimeout(() => r(false), 10000); })')
+    check('End scrolls to the end of the page', bottom == 'true', value('scrollY'))
+
+    for arguments, message in (({'key': 'Return'}, 'unknown key: Return'), ({}, 'invalid request')):
+        reply = browser.reply({'cmd': 'tab.press', 'args': {'tab': int(agent), **arguments}})
+        check(f'tab.press with {arguments} fails', reply['ok'] is False and reply['error'].startswith(message), reply)
+    browser.ctl('tab', 'close', *on_agent)
+
+
 def input_cases(browser, fixture):
     agent = text(browser.ctl('tab', 'new', fixture.url + '?input')).strip()
     on_agent = ['--tab', agent]
@@ -385,7 +467,7 @@ def input_cases(browser, fixture):
 def internal_page_cases():
     with Browser('chrome://version') as browser:
         commands = (['tab', 'text'], ['tab', 'html'], ['tab', 'eval', '1'], ['tab', 'shot', '-o', '-'],
-                    ['tab', 'click', 'body'], ['tab', 'type', 'x'])
+                    ['tab', 'click', 'body'], ['tab', 'type', 'x'], ['tab', 'press', 'Enter'])
         for command in commands:
             result = browser.ctl(*command)
             check(f'{command[1]} refuses a browser-internal page',
@@ -568,6 +650,8 @@ def main():
             tab_cases(browser, fixture)
             page_cases(browser, fixture)
             input_cases(browser, fixture)
+            wait_cases(browser, fixture)
+            press_cases(browser, fixture)
             check('one tab is left and it is active',
                   len(tabs(browser)) == 1 and tabs(browser)[0]['active'], tabs(browser))
         internal_page_cases()

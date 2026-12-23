@@ -8,6 +8,23 @@ use serde_json::{Map, Value, json};
 
 const STDIN_MARKER: &str = "-";
 
+const KEYS: [&str; 14] = [
+    "Enter",
+    "Escape",
+    "Tab",
+    "Space",
+    "Backspace",
+    "Delete",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+];
+
 #[derive(Debug, Parser)]
 #[command(
     name = "gidoractl",
@@ -41,6 +58,8 @@ pub enum TabCommand {
     List,
     /// Open a URL in a new background tab and print the tab id
     New {
+        #[command(flatten)]
+        wait: Wait,
         /// An http or https URL
         url: String,
     },
@@ -48,6 +67,8 @@ pub enum TabCommand {
     Go {
         #[command(flatten)]
         target: Target,
+        #[command(flatten)]
+        wait: Wait,
         /// An http or https URL
         url: String,
     },
@@ -56,10 +77,13 @@ pub enum TabCommand {
         #[command(flatten)]
         target: Target,
     },
-    /// Print the visible text of the page
+    /// Print the visible text of the page, or of one element
     Text {
         #[command(flatten)]
         target: Target,
+        /// Print only the first element that matches this CSS selector
+        #[arg(long, value_name = "SELECTOR")]
+        selector: Option<String>,
     },
     /// Print the HTML of the page
     Html {
@@ -102,6 +126,14 @@ pub enum TabCommand {
         /// The text, or `-` to read it from stdin
         text: String,
     },
+    /// Press a key in the focused element
+    Press {
+        #[command(flatten)]
+        target: Target,
+        /// The name of the key
+        #[arg(value_parser = KEYS)]
+        key: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -109,6 +141,13 @@ pub struct Target {
     /// The tab id from `tab list`; the active tab when omitted
     #[arg(long, value_name = "ID")]
     pub tab: Option<TabId>,
+}
+
+#[derive(Debug, Args)]
+pub struct Wait {
+    /// Answer when an element matches this CSS selector, not when the load stops
+    #[arg(long, value_name = "SELECTOR")]
+    pub wait_for: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,16 +235,18 @@ fn tab_request(command: &TabCommand, stdin: &mut dyn Read) -> anyhow::Result<Req
             cmd: "tab.list",
             args: Map::new(),
         }),
-        TabCommand::New { url } => {
+        TabCommand::New { wait, url } => {
             let mut args = Map::new();
+            insert_wait(&mut args, wait);
             args.insert("url".to_string(), Value::String(url.clone()));
             Ok(Request {
                 cmd: "tab.new",
                 args,
             })
         }
-        TabCommand::Go { target, url } => {
+        TabCommand::Go { target, wait, url } => {
             let mut args = target_args(target);
+            insert_wait(&mut args, wait);
             args.insert("url".to_string(), Value::String(url.clone()));
             Ok(Request {
                 cmd: "tab.go",
@@ -216,10 +257,16 @@ fn tab_request(command: &TabCommand, stdin: &mut dyn Read) -> anyhow::Result<Req
             cmd: "tab.close",
             args: target_args(target),
         }),
-        TabCommand::Text { target } => Ok(Request {
-            cmd: "tab.text",
-            args: target_args(target),
-        }),
+        TabCommand::Text { target, selector } => {
+            let mut args = target_args(target);
+            if let Some(selector) = selector {
+                args.insert("selector".to_string(), Value::String(selector.clone()));
+            }
+            Ok(Request {
+                cmd: "tab.text",
+                args,
+            })
+        }
         TabCommand::Html { target } => Ok(Request {
             cmd: "tab.html",
             args: target_args(target),
@@ -273,6 +320,14 @@ fn tab_request(command: &TabCommand, stdin: &mut dyn Read) -> anyhow::Result<Req
                 args,
             })
         }
+        TabCommand::Press { target, key } => {
+            let mut args = target_args(target);
+            args.insert("key".to_string(), Value::String(key.clone()));
+            Ok(Request {
+                cmd: "tab.press",
+                args,
+            })
+        }
     }
 }
 
@@ -283,6 +338,13 @@ fn target_args(target: &Target) -> Map<String, Value> {
         args.insert("tab".to_string(), json!(id));
     }
     args
+}
+
+fn insert_wait(args: &mut Map<String, Value>, wait: &Wait) {
+    let Wait { wait_for } = wait;
+    if let Some(selector) = wait_for {
+        args.insert("wait_for".to_string(), Value::String(selector.clone()));
+    }
 }
 
 fn text_or_stdin(value: &str, stdin: &mut dyn Read) -> anyhow::Result<String> {
@@ -355,6 +417,10 @@ mod tests {
                 vec!["tab", "type", "hello"],
                 expected("tab.type", json!({"text": "hello"})),
             ),
+            (
+                vec!["tab", "press", "Enter"],
+                expected("tab.press", json!({"key": "Enter"})),
+            ),
         ];
         for (args, request) in cases {
             assert_eq!(wire(&args), request, "for {args:?}");
@@ -372,6 +438,7 @@ mod tests {
             vec!["tab", "shot", "--tab", "42"],
             vec!["tab", "click", "--tab", "42", "a"],
             vec!["tab", "type", "--tab", "42", "x"],
+            vec!["tab", "press", "--tab", "42", "Tab"],
         ];
         for args in cases {
             let Request { args: sent, .. } = wire(&args);
@@ -392,6 +459,28 @@ mod tests {
         assert_eq!(
             wire(&["--json", "tab", "list"]),
             expected("tab.list", json!({}))
+        );
+    }
+
+    #[test]
+    fn a_selector_to_wait_for_or_to_read_travels_with_the_command() {
+        assert_eq!(
+            wire(&["tab", "new", "--wait-for", "#list", "https://example.com/"]),
+            expected(
+                "tab.new",
+                json!({"url": "https://example.com/", "wait_for": "#list"})
+            )
+        );
+        assert_eq!(
+            wire(&["tab", "go", "--wait-for", "#list", "https://example.com/"]),
+            expected(
+                "tab.go",
+                json!({"url": "https://example.com/", "wait_for": "#list"})
+            )
+        );
+        assert_eq!(
+            wire(&["tab", "text", "--selector", "main"]),
+            expected("tab.text", json!({"selector": "main"}))
         );
     }
 
@@ -453,6 +542,14 @@ mod tests {
         assert_eq!(
             usage_error(&["tab", "click", "#go", "--at", "1,2"]),
             ErrorKind::ArgumentConflict
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_is_a_usage_error() {
+        assert_eq!(
+            usage_error(&["tab", "press", "Return"]),
+            ErrorKind::InvalidValue
         );
     }
 

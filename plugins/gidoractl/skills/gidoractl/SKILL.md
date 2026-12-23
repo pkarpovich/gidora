@@ -19,7 +19,7 @@ gidoractl tab text --tab "$tab"
 gidoractl tab close --tab "$tab"
 ```
 
-- `tab new` never activates the tab, the window or the application. The user keeps working.
+- `tab new` never activates the tab, the window or the application. The user keeps working, and sees your tab outlined in purple.
 - Keep the id it prints and pass `--tab <id>` to every later command. Shell variables do not survive between tool calls, so carry the id yourself.
 - A command without `--tab` acts on the tab the user is looking at. That is right for "what is on my screen", and wrong for `go`, `close`, `click` and `type`, which would navigate, close or change the user's own tab.
 - Reuse one tab for a series of pages with `tab go`. Close every tab you opened when the task ends.
@@ -33,19 +33,20 @@ gidoractl tab close --tab "$tab"
 | `tab new <url>` | the id of the new background tab, after the page loaded |
 | `tab go --tab <id> <url>` | the URL the tab ended on, after the page loaded |
 | `tab close --tab <id>` | nothing |
-| `tab text --tab <id>` | the visible text |
+| `tab text --tab <id>` | the visible text; `--selector <css>` limits it to the first match |
 | `tab html --tab <id>` | the HTML |
 | `tab eval --tab <id> <js>` | the value as one line of JSON; `-r` prints a string raw; `-` reads the script from stdin |
 | `tab shot --tab <id> -o <path>` | writes a PNG of the viewport and prints the path |
 | `tab click --tab <id> <selector>` | scrolls the first match into view and clicks its centre |
 | `tab click --tab <id> --at <x>,<y>` | clicks a viewport point |
 | `tab type --tab <id> <text>` | inserts text into the focused element; `-` reads it from stdin |
+| `tab press --tab <id> <key>` | presses `Enter`, `Escape`, `Tab`, `Space`, `Backspace`, `Delete`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `PageUp` or `PageDown` |
 
 Errors go to stderr as `gidoractl: <message>` with exit code 1. `--json` prints the browser's response line, `{"ok":true,"result":{...}}` or `{"ok":false,"error":"..."}`.
 
 ## Reading a page
 
-- Use `tab text` to see what a page is. It carries menus, banners and recommendation blocks, so numbers taken from it by pattern are often the wrong ones.
+- Use `tab text` to see what a page is, and `tab text --selector main` (or `article`, or a container you found) to read only the content. The whole page carries menus, banners and recommendation blocks, so numbers taken from it by pattern are often the wrong ones.
 - Take data with `tab eval`. Write the script to a file, return one JSON value, and pass it with `gidoractl tab eval --tab "$tab" - < script.js`. A script that works on one page of a site works on the next one through `tab go`.
 - Prefer structured sources inside the page: `script[type="application/ld+json"]`, `meta` tags, `data-` attributes. They hold the real price, availability and names.
 - Inspect before you guess a selector: one `tab eval` that lists the candidate elements with their attributes costs less than several wrong clicks.
@@ -53,9 +54,9 @@ Errors go to stderr as `gidoractl: <message>` with exit code 1. `--json` prints 
 
 ## Waiting
 
-`tab new` and `tab go` answer when the page stops loading, or after 30 s. `tab click` answers right after the click and does not wait for what the click starts.
+`tab new` and `tab go` answer when the page stops loading, or after 30 s. When a script draws the content later, add `--wait-for <css>` instead of a sleep: the command answers as soon as the element is there. After 30 s without a match it still prints the id or the URL, and exits with 1. `tab click` and `tab press` answer right away and do not wait for what they start.
 
-After a click that navigates or loads content, wait inside the page. `tab eval` awaits a promise:
+After a click or a key that navigates or loads content, wait inside the page. `tab eval` awaits a promise:
 
 ```js
 new Promise(resolve => {
@@ -74,7 +75,7 @@ Keep the wait under 30 s: every page command fails with `timed out after 30 s` a
 ## Forms
 
 - Click the field first, then `tab type`. The text goes to the focused element.
-- `tab type` inserts text and presses no keys. Submit with `tab click` on the submit button, or with `tab eval "document.querySelector('form').requestSubmit()"`.
+- `tab type` inserts text and presses no keys. Submit with `tab press Enter`, or with `tab click` on the submit button.
 - To replace a value, select it first: `tab eval "document.querySelector('<selector>').select()"`, then `tab type`.
 
 ## The user's account is real
@@ -87,5 +88,5 @@ When a site shows a human check, tell the user which tab holds it, wait until th
 
 - Only `http` and `https` pages. A browser page such as `chrome://settings` answers `tab <id> does not show a web page`.
 - Incognito windows do not exist for the socket.
-- No key presses, no file upload, no downloads, no cookie values.
+- No key combinations, no file upload, no downloads, no cookie values.
 - `tab closed` means the tab went away while a command was running.

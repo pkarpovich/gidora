@@ -12,6 +12,20 @@
     <h1 id="heading">Fixture heading</h1>
     <button id="near" onclick="document.title = 'near clicked'">Near</button>
     <input id="field" type="text">
+    <form id="form" onsubmit="event.preventDefault(); document.title = 'submitted'">
+      <input id="search" type="text">
+    </form>
+    <input id="next" type="text">
     <button id="far" onclick="document.title = 'far clicked'">Far</button>
+    <script>
+      if (location.search.startsWith('?late')) {
+        setTimeout(() => {
+          const late = document.createElement('p');
+          late.id = 'late';
+          late.textContent = 'Late content';
+          document.body.append(late);
+        }, 1500);
+      }
+    </script>
   </body>
 </html>
