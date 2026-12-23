@@ -36,7 +36,7 @@ gidoractl tab close --tab "$tab"
 | `tab text --tab <id>` | the visible text; `--selector <css>` limits it to the first match |
 | `tab html --tab <id>` | the HTML |
 | `tab eval --tab <id> <js>` | the value as one line of JSON; `-r` prints a string raw; `-` reads the script from stdin |
-| `tab shot --tab <id> -o <path>` | writes a PNG of the viewport and prints the path |
+| `tab shot --tab <id> -o <path>` | writes a PNG of the viewport and prints the path; `-o -` writes the PNG to stdout |
 | `tab click --tab <id> <selector>` | scrolls the first match into view and clicks its centre |
 | `tab click --tab <id> --at <x>,<y>` | clicks a viewport point |
 | `tab type --tab <id> <text>` | inserts text into the focused element; `-` reads it from stdin |
@@ -71,6 +71,38 @@ new Promise(resolve => {
 ```
 
 Keep the wait under 30 s: every page command fails with `timed out after 30 s` at that point.
+
+## Long lists
+
+A feed or an order history loads more items when you scroll. This script scrolls until the page stops growing for 2 s:
+
+```js
+(async () => {
+  const deadline = Date.now() + 25000;
+  let height = 0;
+  let still = 0;
+  while (still < 4 && Date.now() < deadline) {
+    scrollTo(0, document.documentElement.scrollHeight);
+    await new Promise(resolve => setTimeout(resolve, 500));
+    const next = document.documentElement.scrollHeight;
+    still = next === height ? still + 1 : 0;
+    height = next;
+  }
+  return { finished: still === 4, height };
+})()
+```
+
+Run it again while `finished` is false, and stop when you have the items you need: some feeds never end. A page that removes the items above the viewport has to be read between the runs.
+
+## Over ssh
+
+The remote shell parses the command line again, so quotes and `$` in a script break. Keep the script in a local file and send it through stdin. The same works for text, and a screenshot comes back through stdout:
+
+```sh
+ssh <host> 'gidoractl tab eval --tab 42 -' < script.js
+ssh <host> 'gidoractl tab type --tab 42 -' < text.txt
+ssh <host> 'gidoractl tab shot --tab 42 -o -' > page.png
+```
 
 ## Forms
 
