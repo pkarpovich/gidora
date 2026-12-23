@@ -16,3 +16,4 @@ gidora/core/language-model.patch
 gidora/ui/name-link-groups.patch
 gidora/core/config-file.patch
 gidora/core/config-extensions.patch
+gidora/ui/agent-tab-accent.patch

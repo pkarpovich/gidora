@@ -5,7 +5,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 
-use crate::cli::{Command, ShotOutput, TabCommand};
+use crate::cli::{Command, ShotOutput, TabCommand, Wait};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
@@ -23,6 +23,7 @@ pub struct Environment {
 pub struct Output {
     pub stdout: Vec<u8>,
     pub file: Option<FileOutput>,
+    pub failure: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,13 +77,17 @@ fn render_tab(
 ) -> anyhow::Result<Output> {
     match command {
         TabCommand::List => tab_list(result),
-        TabCommand::New { url: _ } => {
+        TabCommand::New { wait, url: _ } => {
             let id = integer_field(result, "id")?;
-            Ok(stdout(format!("{id}\n")))
+            waited(stdout(format!("{id}\n")), wait, result)
         }
-        TabCommand::Go { target: _, url: _ } => {
+        TabCommand::Go {
+            target: _,
+            wait,
+            url: _,
+        } => {
             let url = text_field(result, "url")?;
-            Ok(stdout(format!("{url}\n")))
+            waited(stdout(format!("{url}\n")), wait, result)
         }
         TabCommand::Close { target: _ }
         | TabCommand::Click {
@@ -90,8 +95,12 @@ fn render_tab(
             selector: _,
             at: _,
         }
-        | TabCommand::Type { target: _, text: _ } => Ok(Output::default()),
-        TabCommand::Text { target: _ } => Ok(stdout(line(text_field(result, "text")?))),
+        | TabCommand::Type { target: _, text: _ }
+        | TabCommand::Press { target: _, key: _ } => Ok(Output::default()),
+        TabCommand::Text {
+            target: _,
+            selector: _,
+        } => Ok(stdout(line(text_field(result, "text")?))),
         TabCommand::Html { target: _ } => Ok(stdout(line(text_field(result, "html")?))),
         TabCommand::Eval {
             target: _,
@@ -108,6 +117,20 @@ fn render_tab(
         }
         TabCommand::Shot { target: _, output } => shot(result, output.as_ref(), environment),
     }
+}
+
+fn waited(output: Output, wait: &Wait, result: &Value) -> anyhow::Result<Output> {
+    let Wait { wait_for } = wait;
+    let Some(selector) = wait_for else {
+        return Ok(output);
+    };
+    if boolean_field(result, "found")? {
+        return Ok(output);
+    }
+    Ok(Output {
+        failure: Some(format!("timed out after 30 s waiting for: {selector}")),
+        ..output
+    })
 }
 
 fn tab_list(result: &Value) -> anyhow::Result<Output> {
@@ -148,6 +171,7 @@ fn shot(
             return Ok(Output {
                 stdout: bytes,
                 file: None,
+                failure: None,
             });
         }
         Some(ShotOutput::File(path)) => path.clone(),
@@ -163,6 +187,7 @@ fn shot(
     Ok(Output {
         stdout: format!("{}\n", path.display()).into_bytes(),
         file: Some(FileOutput { path, bytes }),
+        failure: None,
     })
 }
 
@@ -170,6 +195,7 @@ fn stdout(text: String) -> Output {
     Output {
         stdout: text.into_bytes(),
         file: None,
+        failure: None,
     }
 }
 
@@ -245,7 +271,7 @@ mod tests {
     }
 
     fn printed(args: &[&str], result: &Value) -> String {
-        let Output { stdout, file } = rendered(args, result);
+        let Output { stdout, file, .. } = rendered(args, result);
         assert_eq!(file, None);
         String::from_utf8(stdout).expect("the output is text")
     }
@@ -318,6 +344,28 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_that_timed_out_still_prints_the_tab_and_fails() {
+        let args = ["tab", "new", "--wait-for", "#a", "https://example.com/"];
+        let found =
+            json!({"id": 42, "url": "https://example.com/", "loading": true, "found": true});
+        let Output {
+            stdout, failure, ..
+        } = rendered(&args, &found);
+        assert_eq!((stdout, failure), (b"42\n".to_vec(), None));
+
+        let missed =
+            json!({"id": 42, "url": "https://example.com/", "loading": false, "found": false});
+        let Output {
+            stdout, failure, ..
+        } = rendered(&args, &missed);
+        assert_eq!(stdout, b"42\n");
+        assert_eq!(
+            failure,
+            Some("timed out after 30 s waiting for: #a".to_string())
+        );
+    }
+
+    #[test]
     fn close_click_and_type_print_nothing() {
         assert_eq!(printed(&["tab", "close"], &json!({"id": 42})), "");
         assert_eq!(
@@ -368,7 +416,7 @@ mod tests {
     #[test]
     fn a_shot_goes_to_a_default_file_named_after_the_tab() {
         let result = json!({"id": 42, "png": STANDARD.encode(PNG)});
-        let Output { stdout, file } = rendered(&["tab", "shot"], &result);
+        let Output { stdout, file, .. } = rendered(&["tab", "shot"], &result);
         let path = PathBuf::from("/var/tmp/shots/gidora-shot-42-1794000000.png");
         assert_eq!(stdout, format!("{}\n", path.display()).into_bytes());
         assert_eq!(
@@ -383,7 +431,7 @@ mod tests {
     #[test]
     fn a_shot_goes_to_the_named_file_or_to_stdout() {
         let result = json!({"id": 42, "png": STANDARD.encode(PNG)});
-        let Output { stdout, file } = rendered(&["tab", "shot", "-o", "page.png"], &result);
+        let Output { stdout, file, .. } = rendered(&["tab", "shot", "-o", "page.png"], &result);
         assert_eq!(stdout, b"page.png\n");
         assert_eq!(
             file,
@@ -393,7 +441,7 @@ mod tests {
             })
         );
 
-        let Output { stdout, file } = rendered(&["tab", "shot", "-o", "-"], &result);
+        let Output { stdout, file, .. } = rendered(&["tab", "shot", "-o", "-"], &result);
         assert_eq!(stdout, PNG);
         assert_eq!(file, None);
     }

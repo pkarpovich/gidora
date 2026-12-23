@@ -50,7 +50,7 @@
    }
 --- /dev/null
 +++ b/chrome/browser/gidora/control/control_dispatcher.cc
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,110 @@
 +// Copyright 2026 The Gidora Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -112,7 +112,7 @@
 +  handlers_.emplace("version", base::BindRepeating(&Version));
 +  handlers_.emplace("tab.list", base::BindRepeating(&TabList));
 +  handlers_.emplace("tab.new", base::BindRepeating(&TabNew, sessions));
-+  handlers_.emplace("tab.go", base::BindRepeating(&TabGo));
++  handlers_.emplace("tab.go", base::BindRepeating(&TabGo, sessions));
 +  handlers_.emplace("tab.close", base::BindRepeating(&TabClose));
 +  handlers_.emplace("tab.text", base::BindRepeating(&TabText, sessions));
 +  handlers_.emplace("tab.html", base::BindRepeating(&TabHtml, sessions));
@@ -120,6 +120,7 @@
 +  handlers_.emplace("tab.shot", base::BindRepeating(&TabShot, sessions));
 +  handlers_.emplace("tab.click", base::BindRepeating(&TabClick, sessions));
 +  handlers_.emplace("tab.type", base::BindRepeating(&TabType, sessions));
++  handlers_.emplace("tab.press", base::BindRepeating(&TabPress, sessions));
 +}
 +
 +ControlDispatcher::~ControlDispatcher() = default;
@@ -666,7 +667,7 @@
  #endif
 --- /dev/null
 +++ b/chrome/browser/gidora/control/tab_commands.cc
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,420 @@
 +// Copyright 2026 The Gidora Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -677,6 +678,8 @@
 +#include <utility>
 +
 +#include "base/functional/bind.h"
++#include "base/json/string_escape.h"
++#include "base/memory/weak_ptr.h"
 +#include "base/strings/strcat.h"
 +#include "base/strings/string_number_conversions.h"
 +#include "base/strings/utf_string_conversions.h"
@@ -691,6 +694,7 @@
 +#include "chrome/browser/ui/tabs/tab_strip_model.h"
 +#include "components/sessions/content/session_tab_helper.h"
 +#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_handle.h"
 +#include "content/public/browser/web_contents.h"
 +#include "content/public/browser/web_contents_observer.h"
 +#include "ui/base/page_transition_types.h"
@@ -702,6 +706,7 @@
 +namespace {
 +
 +constexpr base::TimeDelta kTabTimeout = base::Seconds(30);
++constexpr base::TimeDelta kSelectorPoll = base::Milliseconds(200);
 +constexpr char kTimedOut[] = "timed out after 30 s";
 +
 +bool IsEligible(BrowserWindowInterface* window) {
@@ -775,6 +780,142 @@
 +  CommandCallback callback_;
 +  base::OneShotTimer timer_;
 +};
++
++// Answers when an element of the page that the navigation commits matches the
++// selector. It does not wait for the load to stop: ads and trackers often keep
++// a page loading long after its content is there.
++class SelectorWaiter : public content::WebContentsObserver {
++ public:
++  static void Start(PageSessions* sessions,
++                    content::WebContents* contents,
++                    const std::string& selector,
++                    CommandCallback callback) {
++    new SelectorWaiter(sessions, contents, selector, std::move(callback));
++  }
++
++ private:
++  SelectorWaiter(PageSessions* sessions,
++                 content::WebContents* contents,
++                 const std::string& selector,
++                 CommandCallback callback)
++      : content::WebContentsObserver(contents),
++        sessions_(sessions->AsWeakPtr()),
++        id_(TabIdOf(contents)),
++        expression_(base::StrCat({"!!document.querySelector(",
++                                  base::GetQuotedJSONString(selector), ")"})),
++        callback_(std::move(callback)) {
++    timer_.Start(
++        FROM_HERE, kTabTimeout,
++        base::BindOnce(&SelectorWaiter::Finish, base::Unretained(this), false));
++  }
++
++  ~SelectorWaiter() override {
++    if (acquired_ && sessions_) {
++      sessions_->Release(id_);
++    }
++  }
++
++  void DidFinishNavigation(content::NavigationHandle* navigation) override {
++    if (acquired_ || !navigation->IsInPrimaryMainFrame() ||
++        !navigation->HasCommitted() || !sessions_) {
++      return;
++    }
++    session_ = sessions_->Acquire(web_contents());
++    if (!session_) {
++      Fail("the page cannot be inspected");
++      return;
++    }
++    acquired_ = true;
++    Poll();
++  }
++
++  void WebContentsDestroyed() override {
++    std::move(callback_).Run(base::unexpected("tab closed"));
++    delete this;
++  }
++
++  void Poll() {
++    if (!session_) {
++      return;
++    }
++    session_->Send(
++        "Runtime.evaluate",
++        base::DictValue()
++            .Set("expression", expression_)
++            .Set("returnByValue", true),
++        base::BindOnce(&SelectorWaiter::OnPolled, weak_factory_.GetWeakPtr()));
++  }
++
++  void OnPolled(PageSession::Result result) {
++    // A failed command means that the page navigated during the poll, so the
++    // next poll asks the page that replaced it.
++    if (result.has_value()) {
++      if (const base::DictValue* details =
++              result->FindDict("exceptionDetails")) {
++        const std::string* description =
++            details->FindStringByDottedPath("exception.description");
++        Fail(base::StrCat({"script error: ",
++                           description ? *description : "invalid selector"}));
++        return;
++      }
++      if (result->FindBoolByDottedPath("result.value").value_or(false)) {
++        Finish(true);
++        return;
++      }
++    }
++    poll_timer_.Start(FROM_HERE, kSelectorPoll, this, &SelectorWaiter::Poll);
++  }
++
++  // The id is in the message because the caller of tab.new does not know it.
++  void Fail(std::string_view message) {
++    std::move(callback_).Run(base::unexpected(
++        base::StrCat({"tab ", base::NumberToString(id_), ": ", message})));
++    delete this;
++  }
++
++  void Finish(bool found) {
++    std::move(callback_).Run(
++        base::DictValue()
++            .Set("id", id_)
++            .Set("url", web_contents()->GetLastCommittedURL().spec())
++            .Set("loading", web_contents()->IsLoading())
++            .Set("found", found));
++    delete this;
++  }
++
++  base::WeakPtr<PageSessions> sessions_;
++  base::WeakPtr<PageSession> session_;
++  bool acquired_ = false;
++  const int id_;
++  const std::string expression_;
++  CommandCallback callback_;
++  base::OneShotTimer timer_;
++  base::OneShotTimer poll_timer_;
++  base::WeakPtrFactory<SelectorWaiter> weak_factory_{this};
++};
++
++base::expected<std::optional<std::string>, std::string> WaitSelector(
++    const base::DictValue& args) {
++  const base::Value* selector = args.Find("wait_for");
++  if (!selector) {
++    return std::nullopt;
++  }
++  if (!selector->is_string()) {
++    return base::unexpected("invalid request: wait_for is not a string");
++  }
++  return std::make_optional(selector->GetString());
++}
++
++void WaitForPage(PageSessions* sessions,
++                 content::WebContents* contents,
++                 const std::optional<std::string>& selector,
++                 CommandCallback callback) {
++  if (selector) {
++    SelectorWaiter::Start(sessions, contents, *selector, std::move(callback));
++    return;
++  }
++  LoadWaiter::Start(contents, std::move(callback));
++}
 +
 +class CloseWaiter : public content::WebContentsObserver {
 + public:
@@ -887,6 +1028,12 @@
 +    std::move(callback).Run(base::unexpected(url.error()));
 +    return;
 +  }
++  base::expected<std::optional<std::string>, std::string> selector =
++      WaitSelector(args);
++  if (!selector.has_value()) {
++    std::move(callback).Run(base::unexpected(selector.error()));
++    return;
++  }
 +  BrowserWindowInterface* window = LastActiveEligibleWindow();
 +  if (!window) {
 +    std::move(callback).Run(base::unexpected("no browser window"));
@@ -901,10 +1048,12 @@
 +    return;
 +  }
 +  sessions->Keep(contents);
-+  LoadWaiter::Start(contents, std::move(callback));
++  WaitForPage(sessions, contents, selector.value(), std::move(callback));
 +}
 +
-+void TabGo(base::DictValue args, CommandCallback callback) {
++void TabGo(PageSessions* sessions,
++           base::DictValue args,
++           CommandCallback callback) {
 +  base::expected<GURL, std::string> url = WebUrl(args);
 +  if (!url.has_value()) {
 +    std::move(callback).Run(base::unexpected(url.error()));
@@ -915,10 +1064,16 @@
 +    std::move(callback).Run(base::unexpected(tab.error()));
 +    return;
 +  }
++  base::expected<std::optional<std::string>, std::string> selector =
++      WaitSelector(args);
++  if (!selector.has_value()) {
++    std::move(callback).Run(base::unexpected(selector.error()));
++    return;
++  }
 +  content::NavigationController::LoadURLParams load(url.value());
 +  load.transition_type = ApiTransition();
 +  tab->contents->GetController().LoadURLWithParams(load);
-+  LoadWaiter::Start(tab->contents, std::move(callback));
++  WaitForPage(sessions, tab->contents, selector.value(), std::move(callback));
 +}
 +
 +void TabClose(base::DictValue args, CommandCallback callback) {
@@ -935,7 +1090,7 @@
 +}  // namespace gidora::control
 --- /dev/null
 +++ b/chrome/browser/gidora/control/tab_commands.h
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,47 @@
 +// Copyright 2026 The Gidora Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -975,7 +1130,9 @@
 +void TabNew(PageSessions* sessions,
 +            base::DictValue args,
 +            CommandCallback callback);
-+void TabGo(base::DictValue args, CommandCallback callback);
++void TabGo(PageSessions* sessions,
++           base::DictValue args,
++           CommandCallback callback);
 +void TabClose(base::DictValue args, CommandCallback callback);
 +
 +}  // namespace gidora::control
@@ -983,13 +1140,14 @@
 +#endif  // CHROME_BROWSER_GIDORA_CONTROL_TAB_COMMANDS_H_
 --- /dev/null
 +++ b/chrome/browser/gidora/control/page_commands.cc
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,492 @@
 +// Copyright 2026 The Gidora Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
 +
 +#include "chrome/browser/gidora/control/page_commands.h"
 +
++#include <algorithm>
 +#include <array>
 +#include <optional>
 +#include <string>
@@ -1018,6 +1176,10 @@
 +constexpr char kTimedOut[] = "timed out after 30 s";
 +constexpr char kTextScript[] =
 +    R"(document.body ? document.body.innerText : "")";
++constexpr char kElementTextScript[] = R"((selector => {
++  const element = document.querySelector(selector);
++  return element ? element.innerText ?? element.textContent : null;
++}))";
 +constexpr char kHtmlScript[] = "document.documentElement.outerHTML";
 +constexpr char kLocateScript[] = R"((selector => {
 +  const element = document.querySelector(selector);
@@ -1031,6 +1193,33 @@
 +}))";
 +constexpr auto kClickEvents = std::to_array<std::string_view>(
 +    {"mouseMoved", "mousePressed", "mouseReleased"});
++
++struct Key {
++  std::string_view name;
++  std::string_view key;
++  int code;
++  std::string_view text;
++  // On macOS the editing command comes from AppKit, not from the key event, so
++  // a synthetic key has to name it.
++  std::string_view command;
++};
++
++constexpr auto kKeys = std::to_array<Key>({
++    {"Enter", "Enter", 13, "\r", ""},
++    {"Escape", "Escape", 27, "", ""},
++    {"Tab", "Tab", 9, "", ""},
++    {"Space", " ", 32, " ", ""},
++    {"Backspace", "Backspace", 8, "", "deleteBackward"},
++    {"Delete", "Delete", 46, "", "deleteForward"},
++    {"ArrowUp", "ArrowUp", 38, "", "moveUp"},
++    {"ArrowDown", "ArrowDown", 40, "", "moveDown"},
++    {"ArrowLeft", "ArrowLeft", 37, "", "moveLeft"},
++    {"ArrowRight", "ArrowRight", 39, "", "moveRight"},
++    {"Home", "Home", 36, "", "scrollToBeginningOfDocument"},
++    {"End", "End", 35, "", "scrollToEndOfDocument"},
++    {"PageUp", "PageUp", 33, "", "scrollPageUp"},
++    {"PageDown", "PageDown", 34, "", "scrollPageDown"},
++});
 +
 +using ValueResult = base::expected<base::Value, std::string>;
 +using ValueCallback = base::OnceCallback<void(ValueResult)>;
@@ -1188,6 +1377,40 @@
 +           base::BindOnce(&ReplyWithString, key, std::move(done)));
 +}
 +
++void ReplyWithElementText(std::string selector,
++                          CommandCallback done,
++                          ValueResult value) {
++  if (value.has_value() && value->is_none()) {
++    std::move(done).Run(
++        base::unexpected(base::StrCat({"selector not found: ", selector})));
++    return;
++  }
++  ReplyWithString("text", std::move(done), std::move(value));
++}
++
++void ReadText(base::WeakPtr<PageSession> session,
++              int tab_id,
++              base::DictValue args,
++              CommandCallback done) {
++  const base::Value* selector = args.Find("selector");
++  if (!selector) {
++    EvaluateFixed(kTextScript, "text", std::move(session), tab_id,
++                  std::move(args), std::move(done));
++    return;
++  }
++  if (!selector->is_string()) {
++    std::move(done).Run(
++        base::unexpected("invalid request: selector is not a string"));
++    return;
++  }
++  Evaluate(
++      session.get(),
++      base::StrCat({kElementTextScript, "(",
++                    base::GetQuotedJSONString(selector->GetString()), ")"}),
++      base::BindOnce(&ReplyWithElementText, selector->GetString(),
++                     std::move(done)));
++}
++
 +void EvaluateRequested(base::WeakPtr<PageSession> session,
 +                       int tab_id,
 +                       base::DictValue args,
@@ -1306,13 +1529,65 @@
 +                base::BindOnce(&ReplyEmpty, std::move(done)));
 +}
 +
++base::DictValue KeyEvent(const Key& key, std::string_view type) {
++  return base::DictValue()
++      .Set("type", type)
++      .Set("key", key.key)
++      .Set("code", key.name)
++      .Set("windowsVirtualKeyCode", key.code);
++}
++
++void ReleaseKey(base::WeakPtr<PageSession> session,
++                const Key* key,
++                CommandCallback done,
++                PageSession::Result pressed) {
++  if (!pressed.has_value()) {
++    std::move(done).Run(base::unexpected(pressed.error()));
++    return;
++  }
++  if (!session) {
++    std::move(done).Run(base::unexpected("tab closed"));
++    return;
++  }
++  session->Send("Input.dispatchKeyEvent", KeyEvent(*key, "keyUp"),
++                base::BindOnce(&ReplyEmpty, std::move(done)));
++}
++
++void PressKey(base::WeakPtr<PageSession> session,
++              int tab_id,
++              base::DictValue args,
++              CommandCallback done) {
++  const std::string* name = args.FindString("key");
++  if (!name) {
++    std::move(done).Run(
++        base::unexpected("invalid request: key is missing or not a string"));
++    return;
++  }
++  auto key = std::ranges::find(kKeys, *name, &Key::name);
++  if (key == kKeys.end()) {
++    std::move(done).Run(
++        base::unexpected(base::StrCat({"unknown key: ", *name})));
++    return;
++  }
++  base::DictValue press =
++      KeyEvent(*key, key->text.empty() ? "rawKeyDown" : "keyDown");
++  if (!key->text.empty()) {
++    press.Set("text", key->text);
++  }
++  if (!key->command.empty()) {
++    press.Set("commands", base::ListValue().Append(key->command));
++  }
++  session->Send("Input.dispatchKeyEvent", std::move(press),
++                base::BindOnce(&ReleaseKey, session, &*key, std::move(done)));
++}
++
 +}  // namespace
 +
 +void TabText(PageSessions* sessions,
 +             base::DictValue args,
 +             CommandCallback callback) {
 +  RunOnPage(sessions, std::move(args), std::move(callback),
-+            base::BindOnce(&EvaluateFixed, kTextScript, "text"));
++            base::BindOnce(&ReadText));
 +}
 +
 +void TabHtml(PageSessions* sessions,
@@ -1350,10 +1625,17 @@
 +            base::BindOnce(&InsertText));
 +}
 +
++void TabPress(PageSessions* sessions,
++              base::DictValue args,
++              CommandCallback callback) {
++  RunOnPage(sessions, std::move(args), std::move(callback),
++            base::BindOnce(&PressKey));
++}
++
 +}  // namespace gidora::control
 --- /dev/null
 +++ b/chrome/browser/gidora/control/page_commands.h
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,39 @@
 +// Copyright 2026 The Gidora Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -1386,6 +1668,9 @@
 +void TabType(PageSessions* sessions,
 +             base::DictValue args,
 +             CommandCallback callback);
++void TabPress(PageSessions* sessions,
++              base::DictValue args,
++              CommandCallback callback);
 +
 +}  // namespace gidora::control
 +

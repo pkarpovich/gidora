@@ -1,0 +1,286 @@
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1173,6 +1173,7 @@ source_set("core") {
+     "//chrome/browser/fcm",
+     "//chrome/browser/first_run",
+     "//chrome/browser/gcm",
++    "//chrome/browser/gidora/control:agent_tab",
+     "//chrome/browser/glic",
+     "//chrome/browser/glic/navigation_capture",
+     "//chrome/browser/glic/public:features",
+--- /dev/null
++++ b/chrome/browser/gidora/control/BUILD.gn
+@@ -0,0 +1,16 @@
++# Copyright 2026 The Gidora Authors
++# You can use, redistribute, and/or modify this source code under
++# the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++# A target of its own, because the tab strip cannot depend on //chrome/browser.
++source_set("agent_tab") {
++  sources = [
++    "agent_tab.cc",
++    "agent_tab.h",
++  ]
++
++  deps = [
++    "//base",
++    "//content/public/browser",
++  ]
++}
+--- /dev/null
++++ b/chrome/browser/gidora/control/agent_tab.cc
+@@ -0,0 +1,29 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/gidora/control/agent_tab.h"
++
++#include <memory>
++
++#include "base/supports_user_data.h"
++#include "content/public/browser/web_contents.h"
++
++namespace gidora::control {
++
++namespace {
++
++constexpr char kAgentTabKey[] = "gidora_agent_tab";
++
++}  // namespace
++
++void MarkAgentTab(content::WebContents* contents) {
++  contents->SetUserData(kAgentTabKey,
++                        std::make_unique<base::SupportsUserData::Data>());
++}
++
++bool IsAgentTab(content::WebContents* contents) {
++  return contents->GetUserData(kAgentTabKey) != nullptr;
++}
++
++}  // namespace gidora::control
+--- /dev/null
++++ b/chrome/browser/gidora/control/agent_tab.h
+@@ -0,0 +1,21 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_GIDORA_CONTROL_AGENT_TAB_H_
++#define CHROME_BROWSER_GIDORA_CONTROL_AGENT_TAB_H_
++
++namespace content {
++class WebContents;
++}
++
++namespace gidora::control {
++
++// Marks a tab that was opened through the control socket, so that the tab strip
++// can outline it. The mark lives as long as the tab.
++void MarkAgentTab(content::WebContents* contents);
++bool IsAgentTab(content::WebContents* contents);
++
++}  // namespace gidora::control
++
++#endif  // CHROME_BROWSER_GIDORA_CONTROL_AGENT_TAB_H_
+--- a/chrome/browser/gidora/control/tab_commands.cc
++++ b/chrome/browser/gidora/control/tab_commands.cc
+@@ -15,6 +15,7 @@
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
++#include "chrome/browser/gidora/control/agent_tab.h"
+ #include "chrome/browser/gidora/control/page_session.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -377,6 +378,7 @@ void TabNew(PageSessions* sessions,
+     std::move(callback).Run(base::unexpected("the tab could not be opened"));
+     return;
+   }
++  MarkAgentTab(contents);
+   sessions->Keep(contents);
+   WaitForPage(sessions, contents, selector.value(), std::move(callback));
+ }
+--- a/chrome/browser/ui/views/tabs/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/BUILD.gn
+@@ -254,6 +254,28 @@ source_set("tab") {
+   ]
+ }
+ 
++source_set("agent_tab_outline") {
++  sources = [
++    "agent_tab_outline.cc",
++    "agent_tab_outline.h",
++  ]
++
++  deps = [
++    ":tab_style_views",
++    "//cc/paint",
++    "//chrome/browser/gidora/control:agent_tab",
++    "//chrome/browser/ui/tabs",
++    "//chrome/browser/ui/tabs:tab_group",
++    "//components/tab_groups",
++    "//components/tabs:public",
++    "//content/public/browser",
++    "//skia",
++    "//ui/color",
++    "//ui/gfx",
++    "//ui/views",
++  ]
++}
++
+ source_set("container_tab_accent") {
+   sources = [
+     "container_tab_accent.cc",
+--- /dev/null
++++ b/chrome/browser/ui/views/tabs/agent_tab_outline.cc
+@@ -0,0 +1,49 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/tabs/agent_tab_outline.h"
++
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/gidora/control/agent_tab.h"
++#include "chrome/browser/ui/tabs/tab_group_theme.h"
++#include "chrome/browser/ui/tabs/tab_style.h"
++#include "chrome/browser/ui/views/tabs/tab_style_views.h"
++#include "components/tab_groups/tab_group_color.h"
++#include "components/tabs/public/tab_interface.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/scoped_canvas.h"
++#include "ui/views/view.h"
++#include "ui/views/widget/widget.h"
++
++namespace gidora {
++
++void PaintAgentTabOutline(gfx::Canvas* canvas,
++                          const views::View& view,
++                          const TabStyleViews& tab_style,
++                          const tabs::TabInterface* tab) {
++  if (!tab || !tab->GetContents() || !control::IsAgentTab(tab->GetContents())) {
++    return;
++  }
++
++  gfx::ScopedCanvas scoped_canvas(canvas);
++  const SkPath path = tab_style.GetPath(TabStyle::PathType::kHighlight,
++                                        canvas->image_scale(), {});
++  const float scale = canvas->UndoDeviceScaleFactor();
++  // The clip hides the outer half of the stroke, which leaves 1.5 dp.
++  canvas->ClipPath(path, true);
++
++  const bool frame_active =
++      view.GetWidget() && view.GetWidget()->ShouldPaintAsActive();
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setStyle(cc::PaintFlags::kStroke_Style);
++  flags.setStrokeWidth(3 * scale);
++  flags.setColor(view.GetColorProvider()->GetColor(GetTabGroupTabStripColorId(
++      tab_groups::TabGroupColorId::kPurple, frame_active)));
++  canvas->DrawPath(path, flags);
++}
++
++}  // namespace gidora
+--- /dev/null
++++ b/chrome/browser/ui/views/tabs/agent_tab_outline.h
+@@ -0,0 +1,32 @@
++// Copyright 2026 The Gidora Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_TABS_AGENT_TAB_OUTLINE_H_
++#define CHROME_BROWSER_UI_VIEWS_TABS_AGENT_TAB_OUTLINE_H_
++
++class TabStyleViews;
++
++namespace gfx {
++class Canvas;
++}
++
++namespace tabs {
++class TabInterface;
++}
++
++namespace views {
++class View;
++}
++
++namespace gidora {
++
++// Outlines a tab that was opened through the control socket.
++void PaintAgentTabOutline(gfx::Canvas* canvas,
++                          const views::View& view,
++                          const TabStyleViews& tab_style,
++                          const tabs::TabInterface* tab);
++
++}  // namespace gidora
++
++#endif  // CHROME_BROWSER_UI_VIEWS_TABS_AGENT_TAB_OUTLINE_H_
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -142,6 +142,7 @@ source_set("impl") {
+     "//chrome/browser/ui/views/frame:frame_separator",
+     "//chrome/browser/ui/views/frame:glass_frame_service",
+     "//chrome/browser/ui/views/frame:themed_background",
++    "//chrome/browser/ui/views/tabs:agent_tab_outline",
+     "//chrome/browser/ui/views/tabs:container_tab_accent",
+     "//chrome/browser/ui/views/tabs:tab_style_views",
+     "//chrome/browser/ui/views/tabs/dragging:tab_drag_target",
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -36,6 +36,7 @@
+ #include "chrome/browser/ui/views/frame/browser_frame_view.h"
+ #include "chrome/browser/ui/views/frame/themed_background.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "chrome/browser/ui/views/tabs/agent_tab_outline.h"
+ #include "chrome/browser/ui/views/tabs/common/split_tab_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_z_order_manager.h"
+@@ -903,11 +904,15 @@ void TabView::OnPaint(gfx::Canvas* canva
+   if (orientation_ == TabStripOrientation::kVertical && pinned_ && split_) {
+     // Each of them still shows its own container.
+     container_accent_->Paint(canvas, *this, *tab_styling(), IsActive());
++    gidora::PaintAgentTabOutline(canvas, *this, *tab_styling(),
++                                 GetTabInterface());
+     return;
+   }
+ 
+   tab_styling()->PaintTab(canvas);
+   container_accent_->Paint(canvas, *this, *tab_styling(), IsActive());
++  gidora::PaintAgentTabOutline(canvas, *this, *tab_styling(),
++                               GetTabInterface());
+ 
+   views::View::OnPaint(canvas);
+ }
+--- a/chrome/browser/ui/views/tabs/tab.cc
++++ b/chrome/browser/ui/views/tabs/tab.cc
+@@ -43,6 +43,7 @@
+ #include "chrome/browser/ui/views/event_utils.h"
+ #include "chrome/browser/ui/views/frame/browser_frame_view.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/tabs/agent_tab_outline.h"
+ #include "chrome/browser/ui/views/tabs/browser_tab_strip_controller.h"
+ #include "chrome/browser/ui/views/tabs/container_tab_accent.h"
+ #include "chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h"
+@@ -933,6 +934,8 @@ void Tab::PaintChildren(const views::Pai
+ void Tab::OnPaint(gfx::Canvas* canvas) {
+   tab_style_views()->PaintTab(canvas);
+   container_accent_->Paint(canvas, *this, *tab_style_views(), IsActive());
++  gidora::PaintAgentTabOutline(canvas, *this, *tab_style_views(),
++                               tab_handle_.Get());
+ }
+ 
+ bool Tab::HasContainerOutline() const {
+--- a/chrome/browser/ui/views/tabs/tab/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/tab/BUILD.gn
+@@ -70,6 +70,7 @@ source_set("impl") {
+     "//chrome/browser/ui/views/frame",
+     "//chrome/browser/ui/views/frame:browser_view_header",
+     "//chrome/browser/ui/views/permissions/chip",
++    "//chrome/browser/ui/views/tabs:agent_tab_outline",
+     "//chrome/browser/ui/views/tabs:base",
+     "//chrome/browser/ui/views/tabs:container_tab_accent",
+     "//chrome/browser/ui/views/tabs:tab",
